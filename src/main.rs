@@ -1194,8 +1194,22 @@ fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sende
         let percent = match field.kind {
             ReportKind::Input => {
                 let mut buffer = [0u8; REPORT_BUFFER_SIZE];
-                match handle.read_timeout(&mut buffer, 100) {
-                    Ok(0) => continue,
+                let dexp_protocol = is_dexp_gs_crush_battery_field(field);
+                let read_result = if dexp_protocol {
+                    // The vendor utility sets non-blocking mode and reads up
+                    // to 100 bytes per pass, sleeping 10 ms when no frame exists.
+                    handle.read(&mut buffer[..100])
+                } else {
+                    handle.read_timeout(&mut buffer, 1000)
+                };
+
+                match read_result {
+                    Ok(0) => {
+                        if dexp_protocol {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        continue;
+                    }
                     Ok(length) => {
                         let report = &buffer[..length];
                         if is_dexp_gs_crush_status_only_report(field, report) {
@@ -1296,6 +1310,21 @@ fn start_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<
                 source: waiting_source,
                 connected: true,
             });
+            if profile.battery_field.as_ref().is_some_and(is_dexp_gs_crush_battery_field) {
+                if let Err(error) = handle.set_blocking_mode(false) {
+                    log_event("ERROR", &format!("Could not enable non-blocking DEXP HID reads: {error}"));
+                    let _ = sender.send(BatteryUpdate {
+                        id: profile.id.clone(),
+                        percent: None,
+                        source: format!("DEXP GS Crush: не удалось включить non-blocking HID: {error}"),
+                        connected: false,
+                    });
+                    drop(handle);
+                    drop(api);
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            }
             monitor_open_device(&handle, &profile, &sender);
             let _ = sender.send(BatteryUpdate {
                 id: profile.id.clone(),
