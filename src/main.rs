@@ -986,12 +986,20 @@ fn probe_hid_candidate(
 }
 
 fn is_dexp_gs_crush(candidate: &HidCandidate) -> bool {
-    candidate.vendor_id == 0x1D57
-        && matches!(candidate.product_id, 0xA001 | 0xA011)
+    let product = candidate.product_name.to_ascii_lowercase();
+    let manufacturer = candidate.manufacturer.to_ascii_lowercase();
+    (candidate.vendor_id == 0x1D57 && candidate.product_id == 0xA011)
+        || product.contains("dgs-crush")
+        || product.contains("dgs crush")
+        || (manufacturer.contains("dexp") && product.contains("crush"))
 }
 
 fn dexp_connection_label(candidate: &HidCandidate) -> &'static str {
-    if candidate.product_id == 0xA011 { "USB" } else { "2,4 ГГц ресивер" }
+    if candidate.vendor_id == 0x1D57 && candidate.product_id == 0xA011 {
+        "USB Type-C"
+    } else {
+        "режим не определён по VID/PID"
+    }
 }
 
 
@@ -1462,7 +1470,6 @@ impl HubApp {
                     ui.label("Проверяются HID Battery Strength, Bluetooth Battery Level и Windows BatteryLevel.");
                     ui.label("Во время поиска пошевели мышью 2–3 секунды, чтобы получить входящие USB/HID-отчёты.");
                     ui.label("В список попадут только устройства, от которых удалось получить процент 0–100.");
-                    ui.label("Для HID-устройств без входящих отчётов попробуй пошевелить мышью во время поиска.");
                 });
                 if primary_action(ui, "Начать автоматический поиск", !self.auto_scanning).clicked() {
                     self.start_auto_battery_scan();
