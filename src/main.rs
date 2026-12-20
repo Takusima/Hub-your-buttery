@@ -470,18 +470,25 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
             Ok(None) => {
                 if is_dexp_gs_crush(&candidate) {
                     report.unsupported.push(format!(
-                        "DEXP GS Crush · {:04X}:{:04X} · {}: устройство распознано, но проверенные источники не вернули подтверждённый процент. Не добавлено.",
+                        "DEXP GS Crush · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: устройство распознано, но проверенные источники не вернули подтверждённый процент. Не добавлено.",
                         candidate.vendor_id,
                         candidate.product_id,
-                        dexp_connection_label(&candidate)
+                        dexp_connection_label(&candidate),
+                        candidate.interface_number,
+                        candidate.usage_page,
+                        candidate.usage
                     ));
                 }
             }
             Err(error) => {
                 if is_dexp_gs_crush(&candidate) {
                     report.unsupported.push(format!(
-                        "DEXP GS Crush · {:04X}:{:04X} · интерфейс {}: {error}",
-                        candidate.vendor_id, candidate.product_id, candidate.interface_number
+                        "DEXP GS Crush · {:04X}:{:04X} · интерфейс {} · Usage {:04X}:{:04X}: {error}",
+                        candidate.vendor_id,
+                        candidate.product_id,
+                        candidate.interface_number,
+                        candidate.usage_page,
+                        candidate.usage
                     ));
                 }
             }
@@ -1400,6 +1407,8 @@ impl HubApp {
         let unsupported_count = report.unsupported.len();
         self.status = if added > 0 {
             format!("Автопоиск завершён: добавлено устройств с реальным зарядом — {added}.")
+        } else if duplicates > 0 {
+            format!("Автопоиск завершён: найдены только уже сохранённые устройства ({duplicates}).")
         } else {
             "Автопоиск завершён: подтверждённых источников заряда не найдено. Ничего не добавлено.".to_owned()
         };
@@ -1561,7 +1570,7 @@ impl HubApp {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.strong("Подключи первое устройство");
-                    ui.label("Сначала проверим связь с приёмником, затем попробуем найти поле заряда.");
+                    ui.label("Автопоиск проверит доступные источники и добавит устройство только после получения процента заряда.");
                     ui.label("Поддержка зависит от протокола конкретной модели.");
                 });
                 if primary_action(ui, "Найти устройства с зарядом", true).clicked() {
