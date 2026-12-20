@@ -323,29 +323,32 @@ fn capture_reports(candidate: &HidCandidate) -> Result<(ReportLayout, Vec<Captur
     let mut frames = Vec::new();
     let started = Instant::now();
     let mut next_feature_poll = Instant::now();
+    let mut input_available = true;
 
     while started.elapsed() < SCAN_TIME && frames.len() < 5_000 {
-        match device.read_timeout(&mut buffer, 200) {
-            Ok(length) if length > 0 => {
-                let (report_id, data) = if layout.has_report_ids {
-                    (Some(buffer[0]), buffer[1..length].to_vec())
-                } else {
-                    (None, buffer[..length].to_vec())
-                };
+        if input_available {
+            match device.read_timeout(&mut buffer, 200) {
+                Ok(length) if length > 0 => {
+                    let (report_id, data) = if layout.has_report_ids {
+                        (Some(buffer[0]), buffer[1..length].to_vec())
+                    } else {
+                        (None, buffer[..length].to_vec())
+                    };
 
-                if !data.is_empty() {
-                    frames.push(CapturedReport {
-                        kind: ReportKind::Input,
-                        report_id,
-                        data,
-                    });
+                    if !data.is_empty() {
+                        frames.push(CapturedReport {
+                            kind: ReportKind::Input,
+                            report_id,
+                            data,
+                        });
+                    }
                 }
-            }
-            Ok(_) => {}
-            Err(_) => {
-                // A disconnect is not fatal for the scan; feature reads below may still
-                // succeed if the OS handle remains valid. Do not send any output command.
-                break;
+                Ok(_) => {}
+                Err(_) => {
+                    // Some interfaces have no interrupt-IN endpoint. Continue probing
+                    // declared Feature Reports; only read operations are used here.
+                    input_available = false;
+                }
             }
         }
 
