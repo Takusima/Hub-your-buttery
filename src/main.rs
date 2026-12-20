@@ -3,13 +3,13 @@
 use anyhow::{anyhow, Context, Result};
 use auto_launch::{AutoLaunchBuilder, WindowsEnableMode};
 use directories::ProjectDirs;
-use hidapi::{HidApi, HidDevice};
+use hidapi::{HidApi, HidDevice, MAX_REPORT_DESCRIPTOR_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +21,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const APP_NAME: &str = "Hub-your-buttery";
 const SCAN_TIME: Duration = Duration::from_secs(30);
-const REPORT_BUFFER_SIZE: usize = 256;
+const REPORT_BUFFER_SIZE: usize = 1024;
+const FEATURE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -37,9 +38,11 @@ struct SavedDevice {
     path: String,
     vendor_id: u16,
     product_id: u16,
+    report_kind: ReportKind,
     report_id: Option<u8>,
     report_length: usize,
     byte_offset: usize,
+    input_has_report_ids: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -60,6 +63,13 @@ impl DeviceKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+enum ReportKind {
+    Input,
+    Feature,
+}
+
 #[derive(Debug, Clone)]
 struct HidCandidate {
     path: String,
@@ -72,7 +82,29 @@ struct HidCandidate {
 }
 
 #[derive(Debug, Clone)]
+struct ReportDefinition {
+    kind: ReportKind,
+    report_id: Option<u8>,
+    payload_length: usize,
+}
+
+#[derive(Debug, Default)]
+struct ReportLayout {
+    has_report_ids: bool,
+    input_reports: Vec<ReportDefinition>,
+    feature_reports: Vec<ReportDefinition>,
+}
+
+#[derive(Debug, Clone)]
+struct CapturedReport {
+    kind: ReportKind,
+    report_id: Option<u8>,
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 struct ByteCandidate {
+    kind: ReportKind,
     report_id: Option<u8>,
     report_length: usize,
     offset: usize,
@@ -100,6 +132,7 @@ fn load_config(path: &PathBuf) -> Result<AppConfig> {
     if !path.exists() {
         return Ok(AppConfig::default());
     }
+
     let bytes = fs::read(path).context("Не удалось прочитать devices.json")?;
     serde_json::from_slice(&bytes).context("Некорректный devices.json")
 }
@@ -126,14 +159,19 @@ fn enable_autostart() -> Result<()> {
     Ok(())
 }
 
+fn is_standard_pointer_or_keyboard(usage_page: u16, usage: u16) -> bool {
+    usage_page == 0x07 || (usage_page == 0x01 && matches!(usage, 0x02 | 0x06))
+}
+
 fn enumerate_hid_candidates() -> Result<Vec<HidCandidate>> {
     let api = HidApi::new().context("HIDAPI не смогла перечислить устройства")?;
     let mut result = Vec::new();
     let mut seen = HashSet::new();
 
     for info in api.device_list() {
-        // Do not open standard mouse/keyboard collections: only auxiliary HID interfaces.
-        if matches!(info.usage_page(), 0x01 | 0x07) {
+        // Keep auxiliary and vendor-defined collections, but never open the standard
+        // keyboard or mouse collections that carry ordinary keystrokes or movement.
+        if is_standard_pointer_or_keyboard(info.usage_page(), info.usage()) {
             continue;
         }
 
@@ -162,45 +200,185 @@ fn enumerate_hid_candidates() -> Result<Vec<HidCandidate>> {
     Ok(result)
 }
 
-fn capture_input_reports(candidate: &HidCandidate) -> Result<Vec<Vec<u8>>> {
-    let mut api = HidApi::new()?;
-    let path = CString::new(candidate.path.as_bytes()).context("Некорректный HID path")?;
-    let mut device = Some(api.open_path(&path).context("Не удалось открыть выбранный HID-интерфейс")?);
-    let mut buffer = [0u8; REPORT_BUFFER_SIZE];
-    let mut frames = Vec::new();
-    let started = Instant::now();
+fn parse_report_descriptor(bytes: &[u8]) -> ReportLayout {
+    #[derive(Clone, Copy, Default)]
+    struct GlobalState {
+        report_size: usize,
+        report_count: usize,
+        report_id: u8,
+    }
 
-    while started.elapsed() < SCAN_TIME && frames.len() < 5_000 {
-        let read_result = match device.as_ref() {
-            Some(handle) => handle.read_timeout(&mut buffer, 500),
-            None => {
-                let _ = api.refresh_devices();
-                device = api.open_path(&path).ok();
-                thread::sleep(Duration::from_millis(250));
-                continue;
+    let mut layout = ReportLayout::default();
+    let mut global = GlobalState::default();
+    let mut global_stack = Vec::<GlobalState>::new();
+    let mut report_bits = BTreeMap::<(ReportKind, u8), usize>::new();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let prefix = bytes[cursor];
+        cursor += 1;
+
+        if prefix == 0xFE {
+            if cursor + 2 > bytes.len() {
+                break;
             }
+            let data_length = bytes[cursor] as usize;
+            cursor = cursor.saturating_add(2 + data_length);
+            continue;
+        }
+
+        let data_length = match prefix & 0x03 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
         };
 
-        match read_result {
-            Ok(0) => {}
-            Ok(length) => frames.push(buffer[..length].to_vec()),
-            Err(_) => {
-                // Power-cycling a receiver can invalidate its handle; reopen without writing.
-                device = None;
+        if cursor + data_length > bytes.len() {
+            break;
+        }
+
+        let mut value = 0u32;
+        for index in 0..data_length {
+            value |= (bytes[cursor + index] as u32) << (index * 8);
+        }
+        cursor += data_length;
+
+        let item_type = (prefix >> 2) & 0x03;
+        let item_tag = (prefix >> 4) & 0x0F;
+
+        if item_type == 1 {
+            match item_tag {
+                7 => global.report_size = value as usize,
+                8 => {
+                    global.report_id = value as u8;
+                    layout.has_report_ids = true;
+                }
+                9 => global.report_count = value as usize,
+                10 => global_stack.push(global),
+                11 => {
+                    if let Some(previous) = global_stack.pop() {
+                        global = previous;
+                    }
+                }
+                _ => {}
+            }
+        } else if item_type == 0 {
+            let kind = match item_tag {
+                8 => Some(ReportKind::Input),
+                11 => Some(ReportKind::Feature),
+                _ => None,
+            };
+
+            if let Some(kind) = kind {
+                let bits = global
+                    .report_size
+                    .saturating_mul(global.report_count);
+                let entry = report_bits.entry((kind, global.report_id)).or_default();
+                *entry = entry.saturating_add(bits);
             }
         }
     }
-    Ok(frames)
+
+    for ((kind, id), bits) in report_bits {
+        let payload_length = bits.saturating_add(7) / 8;
+        if payload_length == 0 || payload_length > REPORT_BUFFER_SIZE - 1 {
+            continue;
+        }
+
+        let definition = ReportDefinition {
+            kind,
+            report_id: layout.has_report_ids.then_some(id),
+            payload_length,
+        };
+
+        match kind {
+            ReportKind::Input => layout.input_reports.push(definition),
+            ReportKind::Feature => layout.feature_reports.push(definition),
+        }
+    }
+
+    layout.input_reports.sort_by_key(|item| item.report_id);
+    layout.feature_reports.sort_by_key(|item| item.report_id);
+    layout
 }
 
-fn find_matching_bytes(frames: &[Vec<u8>], current_percent: u8) -> Vec<ByteCandidate> {
-    let mut matches: BTreeMap<(Option<u8>, usize, usize), usize> = BTreeMap::new();
+fn read_report_layout(device: &HidDevice) -> ReportLayout {
+    let mut descriptor = [0u8; MAX_REPORT_DESCRIPTOR_SIZE];
+    match device.get_report_descriptor(&mut descriptor) {
+        Ok(length) => parse_report_descriptor(&descriptor[..length]),
+        Err(_) => ReportLayout::default(),
+    }
+}
+
+fn capture_reports(candidate: &HidCandidate) -> Result<(ReportLayout, Vec<CapturedReport>)> {
+    let api = HidApi::new().context("Не удалось инициализировать HIDAPI")?;
+    let path = CString::new(candidate.path.as_bytes()).context("Некорректный HID path")?;
+    let device = api
+        .open_path(&path)
+        .context("Не удалось открыть выбранный HID-интерфейс")?;
+
+    let layout = read_report_layout(&device);
+    let mut buffer = [0u8; REPORT_BUFFER_SIZE];
+    let mut frames = Vec::new();
+    let started = Instant::now();
+    let mut next_feature_poll = Instant::now();
+
+    while started.elapsed() < SCAN_TIME && frames.len() < 5_000 {
+        match device.read_timeout(&mut buffer, 200) {
+            Ok(length) if length > 0 => {
+                let (report_id, data) = if layout.has_report_ids {
+                    (Some(buffer[0]), buffer[1..length].to_vec())
+                } else {
+                    (None, buffer[..length].to_vec())
+                };
+
+                if !data.is_empty() {
+                    frames.push(CapturedReport {
+                        kind: ReportKind::Input,
+                        report_id,
+                        data,
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // A disconnect is not fatal for the scan; feature reads below may still
+                // succeed if the OS handle remains valid. Do not send any output command.
+                break;
+            }
+        }
+
+        if Instant::now() >= next_feature_poll {
+            for report in &layout.feature_reports {
+                let mut feature = vec![0u8; report.payload_length + 1];
+                feature[0] = report.report_id.unwrap_or(0);
+
+                if let Ok(length) = device.get_feature_report(&mut feature) {
+                    if length > 1 && length <= feature.len() {
+                        frames.push(CapturedReport {
+                            kind: ReportKind::Feature,
+                            report_id: report.report_id,
+                            data: feature[1..length].to_vec(),
+                        });
+                    }
+                }
+            }
+            next_feature_poll = Instant::now() + FEATURE_POLL_INTERVAL;
+        }
+    }
+
+    Ok((layout, frames))
+}
+
+fn find_matching_bytes(frames: &[CapturedReport], current_percent: u8) -> Vec<ByteCandidate> {
+    let mut matches = BTreeMap::<(ReportKind, Option<u8>, usize, usize), usize>::new();
 
     for frame in frames {
-        for (offset, value) in frame.iter().copied().enumerate() {
+        for (offset, value) in frame.data.iter().copied().enumerate() {
             if value <= 100 && value.abs_diff(current_percent) <= 1 {
-                let report_id = if offset == 0 { None } else { frame.first().copied() };
-                *matches.entry((report_id, frame.len(), offset)).or_default() += 1;
+                let key = (frame.kind, frame.report_id, frame.data.len(), offset);
+                *matches.entry(key).or_default() += 1;
             }
         }
     }
@@ -208,13 +386,17 @@ fn find_matching_bytes(frames: &[Vec<u8>], current_percent: u8) -> Vec<ByteCandi
     let mut candidates: Vec<_> = matches
         .into_iter()
         .filter(|(_, hits)| *hits >= 3)
-        .map(|((report_id, report_length, offset), hits)| ByteCandidate {
-            report_id,
-            report_length,
-            offset,
-            hits,
-        })
+        .map(
+            |((kind, report_id, report_length, offset), hits)| ByteCandidate {
+                kind,
+                report_id,
+                report_length,
+                offset,
+                hits,
+            },
+        )
         .collect();
+
     candidates.sort_by(|a, b| b.hits.cmp(&a.hits).then(a.offset.cmp(&b.offset)));
     candidates
 }
@@ -256,13 +438,14 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         Some(value) => value,
         None => return Ok(None),
     };
+
     let index: usize = choice.trim().parse().context("Нужно ввести номер устройства")?;
     let selected = devices
         .get(index.checked_sub(1).ok_or_else(|| anyhow!("Номер начинается с 1"))?)
         .ok_or_else(|| anyhow!("Устройства с таким номером нет"))?;
 
     if config.devices.iter().any(|item| item.path == selected.path) {
-        message_box_ok(APP_NAME, "Это HID-устройство уже добавлено.", MessageBoxIcon::Info);
+        message_box_ok(APP_NAME, "Этот HID-интерфейс уже добавлен.", MessageBoxIcon::Info);
         return Ok(None);
     }
 
@@ -274,25 +457,31 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         Some(value) => value,
         None => return Ok(None),
     };
-    let current_percent: u8 = current.trim().parse().context("Процент должен быть числом от 0 до 100")?;
+
+    let current_percent: u8 = current
+        .trim()
+        .parse()
+        .context("Процент должен быть числом от 0 до 100")?;
     if current_percent > 100 {
         return Err(anyhow!("Процент должен быть в диапазоне 0–100"));
     }
 
     message_box_ok(
         "Сканирование HID",
-        "Сейчас начнётся 30-секундный безопасный захват входящих отчётов. В течение этих 30 секунд выключи и снова включи устройство. Программа не отправляет команды ресиверу.",
+        "Начнётся 30-секундный безопасный захват Input Reports и чтение объявленных Feature Reports. Во время сканирования выключи и снова включи устройство. Программа не отправляет Output Reports и не меняет настройки устройства.",
         MessageBoxIcon::Info,
     );
 
-    let frames = capture_input_reports(selected)?;
+    let (layout, frames) = capture_reports(selected)?;
     let candidates = find_matching_bytes(&frames, current_percent);
+
     if candidates.is_empty() {
-        message_box_ok(
-            APP_NAME,
-            "Не найден байт входящего отчёта, совпадающий с указанным зарядом. Возможно, устройство сообщает батарею через HID Feature Report или Bluetooth API; эта версия пока не поддерживает его протокол. Устройство не добавлено.",
-            MessageBoxIcon::Warning,
-        );
+        let explanation = if layout.feature_reports.is_empty() {
+            "Не найдено совпадающего поля батареи. HID-интерфейс не объявил Feature Reports, а входящие отчёты не содержат устойчивого значения, похожего на введённый процент. Возможно, нужен Bluetooth API или фирменный протокол."
+        } else {
+            "Не найдено совпадающего поля батареи ни во входящих, ни в читаемых Feature Reports. Возможно, нужен Bluetooth API или фирменный протокол."
+        };
+        message_box_ok(APP_NAME, explanation, MessageBoxIcon::Warning);
         return Ok(None);
     }
 
@@ -303,10 +492,11 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
             let report = item
                 .report_id
                 .map(|id| format!("ID {id:02X}"))
-                .unwrap_or_else(|| "без Report ID".to_owned());
+                .unwrap_or_else(|| "без ID".to_owned());
             format!(
-                "{}. {report}, длина {}, байт {}, совпадений {}",
+                "{}. {:?} {report}, длина {}, байт {}, совпадений {}",
                 index + 1,
+                item.kind,
                 item.report_length,
                 item.offset,
                 item.hits
@@ -316,13 +506,14 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         .join("\n");
 
     let selected_byte = match input_box(
-        "Выбор показателя батареи",
-        &format!("Выбери байт, который соответствует известному уровню заряда:\n\n{candidate_listing}\n\nНомер:"),
+        "Выбор поля батареи",
+        &format!("Выбери поле, совпадающее с известным зарядом:\n\n{candidate_listing}\n\nНомер:"),
         "1",
     ) {
         Some(value) => value,
         None => return Ok(None),
     };
+
     let byte_index: usize = selected_byte.trim().parse().context("Нужно ввести номер кандидата")?;
     let byte = candidates
         .get(byte_index.checked_sub(1).ok_or_else(|| anyhow!("Номер начинается с 1"))?)
@@ -352,72 +543,130 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         path: selected.path.clone(),
         vendor_id: selected.vendor_id,
         product_id: selected.product_id,
+        report_kind: byte.kind,
         report_id: byte.report_id,
         report_length: byte.report_length,
         byte_offset: byte.offset,
+        input_has_report_ids: layout.has_report_ids,
     }))
 }
 
-fn start_monitor(device: SavedDevice, sender: Sender<BatteryUpdate>) {
-    thread::spawn(move || loop {
-        let api = match HidApi::new() {
-            Ok(api) => api,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(3));
-                continue;
-            }
-        };
-        let path = match CString::new(device.path.as_bytes()) {
-            Ok(path) => path,
-            Err(_) => return,
-        };
-        let handle = match api.open_path(&path) {
-            Ok(handle) => handle,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(3));
-                continue;
-            }
-        };
+fn start_monitor(device: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<()> {
+    thread::Builder::new()
+        .name(format!("battery-{:04x}-{:04x}", device.vendor_id, device.product_id))
+        .spawn(move || {
+            loop {
+                let mut api = match HidApi::new() {
+                    Ok(api) => api,
+                    Err(_) => {
+                        thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                };
 
-        monitor_open_device(&handle, &device, &sender);
-        thread::sleep(Duration::from_secs(2));
-    });
+                let _ = api.refresh_devices();
+                let path = match CString::new(device.path.as_bytes()) {
+                    Ok(path) => path,
+                    Err(_) => return,
+                };
+
+                let handle = match api.open_path(&path) {
+                    Ok(handle) => handle,
+                    Err(_) => {
+                        thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
+                };
+
+                monitor_open_device(&handle, &device, &sender);
+                drop(handle);
+                drop(api);
+                thread::sleep(Duration::from_secs(2));
+            }
+        })
+        .context("Не удалось запустить поток чтения батареи")?;
+
+    Ok(())
 }
 
-fn monitor_open_device(device_handle: &HidDevice, profile: &SavedDevice, sender: &Sender<BatteryUpdate>) {
-    let mut buffer = [0u8; REPORT_BUFFER_SIZE];
+fn monitor_open_device(
+    device_handle: &HidDevice,
+    profile: &SavedDevice,
+    sender: &Sender<BatteryUpdate>,
+) {
     let mut last_sent = None;
 
     loop {
-        match device_handle.read_timeout(&mut buffer, 1_000) {
-            Ok(0) => continue,
-            Ok(length) => {
-                if length != profile.report_length {
-                    continue;
+        let percent = match profile.report_kind {
+            ReportKind::Input => {
+                let mut buffer = [0u8; REPORT_BUFFER_SIZE];
+                match device_handle.read_timeout(&mut buffer, 1_000) {
+                    Ok(0) => continue,
+                    Ok(length) => {
+                        let data = if profile.input_has_report_ids {
+                            if Some(buffer[0]) != profile.report_id {
+                                continue;
+                            }
+                            &buffer[1..length]
+                        } else {
+                            &buffer[..length]
+                        };
+
+                        if data.len() != profile.report_length {
+                            continue;
+                        }
+                        data.get(profile.byte_offset).copied()
+                    }
+                    Err(_) => return,
                 }
-                if let Some(expected_id) = profile.report_id {
-                    if buffer.first().copied() != Some(expected_id) {
+            }
+            ReportKind::Feature => {
+                let mut buffer = vec![0u8; profile.report_length + 1];
+                buffer[0] = profile.report_id.unwrap_or(0);
+
+                match device_handle.get_feature_report(&mut buffer) {
+                    Ok(length) if length > 1 && length <= buffer.len() => {
+                        let data = &buffer[1..length];
+                        if data.len() != profile.report_length {
+                            thread::sleep(FEATURE_POLL_INTERVAL);
+                            continue;
+                        }
+                        data.get(profile.byte_offset).copied()
+                    }
+                    Ok(_) => {
+                        thread::sleep(FEATURE_POLL_INTERVAL);
                         continue;
                     }
+                    Err(_) => return,
                 }
-                let Some(percent) = buffer[..length].get(profile.byte_offset).copied() else {
-                    continue;
-                };
-                if percent > 100 || last_sent == Some(percent) {
-                    continue;
-                }
-                if sender
-                    .send(BatteryUpdate {
-                        id: profile.id.clone(),
-                        percent,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                last_sent = Some(percent);
             }
-            Err(_) => return,
+        };
+
+        let Some(percent) = percent else {
+            thread::sleep(FEATURE_POLL_INTERVAL);
+            continue;
+        };
+
+        if percent > 100 || last_sent == Some(percent) {
+            if profile.report_kind == ReportKind::Feature {
+                thread::sleep(FEATURE_POLL_INTERVAL);
+            }
+            continue;
+        }
+
+        if sender
+            .send(BatteryUpdate {
+                id: profile.id.clone(),
+                percent,
+            })
+            .is_err()
+        {
+            return;
+        }
+
+        last_sent = Some(percent);
+        if profile.report_kind == ReportKind::Feature {
+            thread::sleep(FEATURE_POLL_INTERVAL);
         }
     }
 }
@@ -447,6 +696,7 @@ fn build_tray_icons(
             Some(value) => format!("{} — {}%", device.label, value),
             None => format!("{} — заряд пока не получен", device.label),
         };
+
         if let Ok(icon) = TrayIconBuilder::new()
             .with_icon(render_device_icon(device.kind, percent))
             .with_tooltip(tooltip)
@@ -464,30 +714,34 @@ fn render_hub_icon() -> Icon {
     let mut pixels = vec![0u8; 32 * 32 * 4];
     fill_rect(&mut pixels, 5, 5, 27, 27, [105, 66, 190, 255]);
     fill_rect(&mut pixels, 9, 9, 23, 23, [28, 20, 42, 255]);
-    draw_digit(&mut pixels, 12, 12, 4, [230, 220, 255, 255]);
+    draw_digit(&mut pixels, 14, 13, 4, [230, 220, 255, 255]);
     Icon::from_rgba(pixels, 32, 32).expect("valid 32x32 RGBA icon")
 }
 
 fn render_device_icon(kind: DeviceKind, percent: Option<u8>) -> Icon {
     let mut pixels = vec![0u8; 32 * 32 * 4];
+
     match kind {
         DeviceKind::Mouse => draw_mouse(&mut pixels),
         DeviceKind::Headset => draw_headset(&mut pixels),
         DeviceKind::Other => draw_other(&mut pixels),
     }
 
-    let text = percent.map(|value| format!("{value}")).unwrap_or_else(|| "--".to_owned());
-    let glyph_width = 8;
-    let total_width = text.len() * glyph_width - 2;
-    let mut x = 31usize.saturating_sub(total_width);
-    for character in text.chars() {
-        if character.is_ascii_digit() {
-            draw_digit(&mut pixels, x, 12, character.to_digit(10).unwrap() as usize, [242, 238, 255, 255]);
+    let text = percent
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "--".to_owned());
+    let start_x = 31usize.saturating_sub(text.len() * 4);
+    let color = [242, 238, 255, 255];
+
+    for (index, character) in text.chars().enumerate() {
+        let x = start_x + index * 4;
+        if let Some(digit) = character.to_digit(10) {
+            draw_digit(&mut pixels, x, 13, digit as usize, color);
         } else {
-            draw_dash(&mut pixels, x, 16, [242, 238, 255, 255]);
+            draw_dash(&mut pixels, x, 15, color);
         }
-        x += glyph_width;
     }
+
     Icon::from_rgba(pixels, 32, 32).expect("valid 32x32 RGBA icon")
 }
 
@@ -509,24 +763,32 @@ fn fill_rect(pixels: &mut [u8], x1: usize, y1: usize, x2: usize, y2: usize, colo
 
 fn draw_mouse(pixels: &mut [u8]) {
     let purple = [165, 126, 255, 255];
-    fill_rect(pixels, 3, 7, 10, 25, purple);
-    fill_rect(pixels, 4, 8, 9, 24, [34, 24, 53, 255]);
-    fill_rect(pixels, 6, 8, 7, 14, purple);
-    fill_rect(pixels, 3, 15, 10, 16, purple);
+    fill_rect(pixels, 3, 6, 13, 26, purple);
+    fill_rect(pixels, 5, 8, 11, 24, [34, 24, 53, 255]);
+    fill_rect(pixels, 7, 8, 9, 14, purple);
+    fill_rect(pixels, 3, 15, 13, 17, purple);
 }
 
 fn draw_headset(pixels: &mut [u8]) {
     let purple = [165, 126, 255, 255];
-    for (x, y) in [(3, 15), (3, 11), (4, 8), (6, 6), (8, 6), (10, 8), (11, 11), (11, 15)] {
+    for (x, y) in [
+        (4, 14),
+        (4, 10),
+        (6, 7),
+        (8, 5),
+        (10, 7),
+        (12, 10),
+        (12, 14),
+    ] {
         fill_rect(pixels, x, y, x + 2, y + 3, purple);
     }
-    fill_rect(pixels, 2, 14, 6, 23, purple);
-    fill_rect(pixels, 9, 14, 13, 23, purple);
+    fill_rect(pixels, 3, 14, 7, 24, purple);
+    fill_rect(pixels, 11, 14, 15, 24, purple);
 }
 
 fn draw_other(pixels: &mut [u8]) {
-    fill_rect(pixels, 3, 7, 12, 25, [165, 126, 255, 255]);
-    fill_rect(pixels, 6, 10, 9, 22, [34, 24, 42, 255]);
+    fill_rect(pixels, 3, 7, 13, 25, [165, 126, 255, 255]);
+    fill_rect(pixels, 6, 10, 10, 22, [34, 24, 42, 255]);
 }
 
 fn draw_digit(pixels: &mut [u8], x: usize, y: usize, digit: usize, color: [u8; 4]) {
@@ -542,26 +804,28 @@ fn draw_digit(pixels: &mut [u8], x: usize, y: usize, digit: usize, color: [u8; 4
         [0b111, 0b101, 0b111, 0b101, 0b111],
         [0b111, 0b101, 0b111, 0b001, 0b111],
     ];
+
     for (row, bits) in FONT[digit].iter().enumerate() {
         for col in 0..3 {
             if bits & (1 << (2 - col)) != 0 {
-                fill_rect(pixels, x + col * 2, y + row * 2, x + col * 2 + 2, y + row * 2 + 2, color);
+                put_pixel(pixels, x + col, y + row, color);
             }
         }
     }
 }
 
 fn draw_dash(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
-    fill_rect(pixels, x, y, x + 5, y + 2, color);
+    fill_rect(pixels, x, y, x + 3, y + 1, color);
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     if !cfg!(windows) {
         return Err(anyhow!("Hub-your-buttery предназначен для Windows 10/11"));
     }
 
     let path = config_path()?;
     let mut config = load_config(&path)?;
+
     if let Err(error) = enable_autostart() {
         message_box_ok(
             APP_NAME,
@@ -572,7 +836,7 @@ fn main() -> Result<()> {
 
     let (battery_tx, battery_rx) = mpsc::channel::<BatteryUpdate>();
     for device in config.devices.clone() {
-        start_monitor(device, battery_tx.clone());
+        start_monitor(device, battery_tx.clone())?;
     }
 
     let menu = Menu::new();
@@ -581,8 +845,10 @@ fn main() -> Result<()> {
     let separator = PredefinedMenuItem::separator();
     menu.append_items(&[&add_item, &separator, &quit_item])?;
 
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let mut builder = EventLoopBuilder::<UserEvent>::with_user_event();
+    let event_loop = builder.build();
     let proxy = event_loop.create_proxy();
+
     MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
@@ -598,15 +864,21 @@ fn main() -> Result<()> {
                 icons = build_tray_icons(&config.devices, &battery_state, &menu);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
-                if event.id == *add_item.id() {
+                if event.id() == add_item.id() {
                     match add_device_flow(&config) {
                         Ok(Some(device)) => {
-                            start_monitor(device.clone(), battery_tx.clone());
-                            config.devices.push(device);
+                            config.devices.push(device.clone());
                             if let Err(error) = save_config(&path, &config) {
+                                config.devices.pop();
                                 message_box_ok(
                                     APP_NAME,
                                     &format!("Не удалось сохранить устройство: {error:#}"),
+                                    MessageBoxIcon::Error,
+                                );
+                            } else if let Err(error) = start_monitor(device, battery_tx.clone()) {
+                                message_box_ok(
+                                    APP_NAME,
+                                    &format!("Устройство сохранено, но монитор не запустился: {error:#}"),
                                     MessageBoxIcon::Error,
                                 );
                             }
@@ -619,7 +891,7 @@ fn main() -> Result<()> {
                             MessageBoxIcon::Error,
                         ),
                     }
-                } else if event.id == *quit_item.id() {
+                } else if event.id() == quit_item.id() {
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -628,7 +900,10 @@ fn main() -> Result<()> {
                     battery_state.insert(update.id.clone(), update.percent);
                     if let Some((_, tray)) = icons.iter().find(|(id, _)| id == &update.id) {
                         if let Some(device) = config.devices.iter().find(|item| item.id == update.id) {
-                            let _ = tray.set_icon(Some(render_device_icon(device.kind, Some(update.percent))));
+                            let _ = tray.set_icon(Some(render_device_icon(
+                                device.kind,
+                                Some(update.percent),
+                            )));
                             let tooltip = format!("{} — {}%", device.label, update.percent);
                             let _ = tray.set_tooltip(Some(tooltip.as_str()));
                         }
@@ -640,25 +915,106 @@ fn main() -> Result<()> {
     });
 }
 
+fn main() {
+    if let Err(error) = run() {
+        message_box_ok(
+            APP_NAME,
+            &format!("Приложение завершилось с ошибкой:\n{error:#}"),
+            MessageBoxIcon::Error,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn calibration_finds_a_repeated_matching_byte() {
-        let frames = vec![vec![0x04, 86, 2], vec![0x04, 86, 3], vec![0x04, 86, 4]];
+    fn report_descriptor_finds_input_and_feature_report_lengths() {
+        // One 2-byte input report and one 4-byte feature report, both using ID 4.
+        let descriptor = [
+            0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x04, 0x75, 0x08, 0x95, 0x02, 0x81,
+            0x02, 0x75, 0x08, 0x95, 0x04, 0xB1, 0x02, 0xC0,
+        ];
+
+        let layout = parse_report_descriptor(&descriptor);
+        assert!(layout.has_report_ids);
+        assert_eq!(layout.input_reports.len(), 1);
+        assert_eq!(layout.feature_reports.len(), 1);
+        assert_eq!(layout.input_reports[0].report_id, Some(4));
+        assert_eq!(layout.input_reports[0].payload_length, 2);
+        assert_eq!(layout.feature_reports[0].payload_length, 4);
+    }
+
+    #[test]
+    fn report_descriptor_supports_unnumbered_input_report() {
+        let descriptor = [0x75, 0x08, 0x95, 0x01, 0x81, 0x02];
+        let layout = parse_report_descriptor(&descriptor);
+
+        assert!(!layout.has_report_ids);
+        assert_eq!(layout.input_reports.len(), 1);
+        assert_eq!(layout.input_reports[0].report_id, None);
+        assert_eq!(layout.input_reports[0].payload_length, 1);
+    }
+
+    #[test]
+    fn calibration_finds_a_repeated_matching_input_byte() {
+        let frames = vec![
+            CapturedReport {
+                kind: ReportKind::Input,
+                report_id: Some(4),
+                data: vec![86, 2],
+            },
+            CapturedReport {
+                kind: ReportKind::Input,
+                report_id: Some(4),
+                data: vec![86, 3],
+            },
+            CapturedReport {
+                kind: ReportKind::Input,
+                report_id: Some(4),
+                data: vec![86, 4],
+            },
+        ];
+
         let candidates = find_matching_bytes(&frames, 86);
         assert!(candidates.iter().any(|item| {
-            item.report_id == Some(0x04)
-                && item.report_length == 3
-                && item.offset == 1
+            item.kind == ReportKind::Input
+                && item.report_id == Some(4)
+                && item.report_length == 2
+                && item.offset == 0
                 && item.hits == 3
         }));
     }
 
     #[test]
     fn calibration_does_not_invent_a_percentage() {
-        let frames = vec![vec![0x04, 55], vec![0x04, 56], vec![0x04, 54]];
+        let frames = vec![
+            CapturedReport {
+                kind: ReportKind::Input,
+                report_id: Some(4),
+                data: vec![55],
+            },
+            CapturedReport {
+                kind: ReportKind::Input,
+                report_id: Some(4),
+                data: vec![56],
+            },
+            CapturedReport {
+                kind: ReportKind::Input,
+                report_id: Some(4),
+                data: vec![54],
+            },
+        ];
+
         assert!(find_matching_bytes(&frames, 86).is_empty());
+    }
+
+    #[test]
+    fn standard_mouse_and_keyboard_collections_are_skipped_only() {
+        assert!(is_standard_pointer_or_keyboard(0x01, 0x02));
+        assert!(is_standard_pointer_or_keyboard(0x07, 0x06));
+        assert!(!is_standard_pointer_or_keyboard(0xFF00, 0x01));
+        assert!(!is_standard_pointer_or_keyboard(0x01, 0x80));
     }
 }
