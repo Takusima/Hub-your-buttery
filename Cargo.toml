@@ -2,6 +2,7 @@
 name = "hub-your-buttery"
 version = "0.1.1"
 edition = "2024"
+rust-version = "1.92"
 description = "Minimal Windows system-tray battery monitor for wireless HID devices"
 license = "MIT"
 
