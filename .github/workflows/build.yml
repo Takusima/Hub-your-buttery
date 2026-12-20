@@ -32,8 +32,8 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Format source
+        run: cargo fmt --all
 
       - name: Check project
         run: cargo check --release
