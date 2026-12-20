@@ -8,8 +8,9 @@ use hidapi::{HidApi, HidDevice, MAX_REPORT_DESCRIPTOR_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::Write as IoWrite;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1805,12 +1806,14 @@ fn main() -> eframe::Result<()> {
         Ok(None) => return Ok(()),
         Err(error) => {
             eprintln!("Single-instance check failed: {error:#}");
-            return Err(eframe::Error::AppCreation(Box::new(error)));
+            return Err(eframe::Error::AppCreation(Box::new(std::io::Error::other(format!("{error:#}")))));
         }
     };
 
     log_event("INFO", &format!("Application started: {APP_VERSION}"));
-    let path = config_path().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let path = config_path().map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::other(format!("{error:#}"))))
+    })?;
     let config = load_config(&path).unwrap_or_else(|error| {
         log_event("ERROR", &format!("Configuration load failed: {error:#}"));
         AppConfig::default()
