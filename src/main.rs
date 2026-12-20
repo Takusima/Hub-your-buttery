@@ -1034,6 +1034,13 @@ fn decode_dexp_gs_crush_input_report(report: &[u8]) -> Option<u8> {
     }
 }
 
+fn is_dexp_gs_crush_status_only_report(field: &HidBatteryField, report: &[u8]) -> bool {
+    is_dexp_gs_crush_battery_field(field)
+        && report.len() >= 4
+        && report[..3] == [0x11, 0x11, 0x48]
+        && report[3] == 0x03
+}
+
 fn decode_dexp_gs_crush_battery_report(
     candidate: &HidCandidate,
     report: &[u8],
@@ -1182,13 +1189,31 @@ fn dexp_connection_label(candidate: &HidCandidate) -> &'static str {
 fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sender<BatteryUpdate>) {
     let Some(field) = profile.battery_field.as_ref() else { return; };
     let mut last_value = None;
+    let mut status_only_active = false;
     loop {
         let percent = match field.kind {
             ReportKind::Input => {
                 let mut buffer = [0u8; REPORT_BUFFER_SIZE];
                 match handle.read_timeout(&mut buffer, 100) {
                     Ok(0) => continue,
-                    Ok(length) => decode_hid_battery_report(field, field.report_id.is_some(), &buffer[..length]),
+                    Ok(length) => {
+                        let report = &buffer[..length];
+                        if is_dexp_gs_crush_status_only_report(field, report) {
+                            if !status_only_active {
+                                let _ = sender.send(BatteryUpdate {
+                                    id: profile.id.clone(),
+                                    percent: None,
+                                    source: "DEXP GS Crush: состояние 0x03, процент не передан".to_owned(),
+                                    connected: true,
+                                });
+                            }
+                            status_only_active = true;
+                            last_value = None;
+                            continue;
+                        }
+                        status_only_active = false;
+                        decode_hid_battery_report(field, field.report_id.is_some(), report)
+                    }
                     Err(_) => return,
                 }
             }
@@ -2233,6 +2258,19 @@ mod tests {
             decode_dexp_gs_crush_battery_report(&candidate, &[0x10, 0x11, 0x48, 0x01, 73]),
             None
         );
+    }
+
+    #[test]
+    fn dexp_state_three_is_reported_as_status_not_a_percentage() {
+        let field = dexp_gs_crush_battery_field();
+        assert!(is_dexp_gs_crush_status_only_report(
+            &field,
+            &[0x11, 0x11, 0x48, 0x03, 88]
+        ));
+        assert!(!is_dexp_gs_crush_status_only_report(
+            &field,
+            &[0x11, 0x11, 0x48, 0x01, 88]
+        ));
     }
 
     #[test]
