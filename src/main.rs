@@ -415,7 +415,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
     for candidate in candidates {
         let tx = sender.clone();
         thread::spawn(move || {
-            let result = probe_hid_candidate(&candidate, Duration::from_millis(1100))
+            let result = probe_hid_candidate(&candidate, Duration::from_secs(3))
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send((candidate, result));
         });
@@ -438,7 +438,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
             Ok(probe) => {
                 if is_dexp_gs_crush(&candidate) {
                     report.unsupported.push(format!(
-                        "DEXP GS Crush · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Формат батареи не подтверждён, устройство не добавлено.",
+                        "DEXP GS Crush · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Input samples: {:?}. Feature samples: {:?}. Формат батареи не подтверждён, устройство не добавлено.",
                         candidate.vendor_id,
                         candidate.product_id,
                         dexp_connection_label(&candidate),
@@ -449,6 +449,8 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                         probe.input_frames,
                         probe.feature_report_count,
                         probe.feature_reads,
+                        probe.input_samples,
+                        probe.feature_samples,
                     ));
                     log_event("INFO", &format!(
                         "DEXP GS Crush {:04X}:{:04X} interface {} HID sample; input={:?}; feature={:?}",
@@ -1458,6 +1460,7 @@ impl HubApp {
                 ui.vertical(|ui| {
                     ui.strong("Поиск устройств с реальным зарядом");
                     ui.label("Проверяются HID Battery Strength, Bluetooth Battery Level и Windows BatteryLevel.");
+                    ui.label("Во время поиска пошевели мышью 2–3 секунды, чтобы получить входящие USB/HID-отчёты.");
                     ui.label("В список попадут только устройства, от которых удалось получить процент 0–100.");
                     ui.label("Для HID-устройств без входящих отчётов попробуй пошевелить мышью во время поиска.");
                 });
