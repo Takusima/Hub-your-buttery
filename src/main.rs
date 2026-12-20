@@ -11,6 +11,8 @@ use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+mod taskbar_widget;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -335,16 +337,19 @@ struct HubApp{
     pending:Option<(HidCandidate,bool)>,status:String,scanning:bool,
     battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
     ui_rx:Receiver<UiMessage>,ui_tx:Sender<UiMessage>,monitor_started:HashSet<String>,
+    taskbar_snapshot:Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
+    taskbar_actions:Receiver<taskbar_widget::TaskbarAction>,
 }
 impl HubApp{
-    fn new(config:AppConfig,path:PathBuf,battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>)->Self{
+    fn new(config:AppConfig,path:PathBuf,battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
+        taskbar_snapshot:Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,taskbar_actions:Receiver<taskbar_widget::TaskbarAction>)->Self{
         let (ui_tx,ui_rx)=mpsc::channel();
         let initial=enumerate_hid_candidates().unwrap_or_default();
         let known_paths=initial.iter().map(|candidate|candidate.path.clone()).collect();
         let mut app=Self{config,path,candidates:initial,selected:0,kind:0,label:String::new(),
             ble_candidates:Vec::new(),selected_ble:0,ble_scanning:false,known_paths,last_auto_scan:Instant::now(),
             known_percent:"80".into(),byte_candidates:Vec::new(),selected_byte:0,pending:None,status:"Готово".into(),scanning:false,
-            battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new()};
+            battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new(),taskbar_snapshot,taskbar_actions};
         for device in app.config.devices.clone(){app.start_device_monitor(device);}app
     }
     fn start_device_monitor(&mut self,device:SavedDevice){
@@ -419,6 +424,15 @@ impl eframe::App for HubApp{
         style.visuals.override_text_color=Some(egui::Color32::from_rgb(237,230,248));
         ctx.set_style(style);
         while let Ok(update)=self.battery_rx.try_recv(){if let Some(d)=self.config.devices.iter_mut().find(|d|d.id==update.id){d.battery=Some(update.percent);d.connected=true;}}
+        while let Ok(action)=self.taskbar_actions.try_recv(){
+            match action {
+                taskbar_widget::TaskbarAction::OpenSettings=>{
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                taskbar_widget::TaskbarAction::Exit=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
         while let Ok(message)=self.ui_rx.try_recv(){match message{
             UiMessage::Candidates(Ok(list))=>{self.candidates=list;self.selected=0;self.status=format!("Обнаружено HID-интерфейсов: {}",self.candidates.len());}
             UiMessage::Candidates(Err(e))=>self.status=format!("Ошибка поиска: {e}"),
@@ -540,6 +554,12 @@ impl eframe::App for HubApp{
             ui.label(self.config.sound_path.as_deref().unwrap_or("Используется системный звук Windows"));
             ui.add_space(10.0);ui.label(egui::RichText::new(&self.status).color(egui::Color32::from_rgb(190,158,235)));
         });
+        if let Ok(mut snapshot)=self.taskbar_snapshot.lock(){
+            *snapshot=self.config.devices.iter().map(|device|taskbar_widget::TaskbarEntry{
+                kind:match device.kind{DeviceKind::Mouse=>0,DeviceKind::Headset=>1,DeviceKind::Other=>2},
+                percent:device.battery,
+            }).collect();
+        }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
@@ -548,9 +568,10 @@ fn main()->eframe::Result<()>{
     let config=load_config(&path).unwrap_or_default();
     if config.autostart{let _=set_autostart(true);}
     let (tx,rx)=mpsc::channel();
+    let (taskbar_snapshot,taskbar_actions)=taskbar_widget::launch();
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([900.0,720.0])
         .with_min_inner_size([720.0,560.0]).with_title(APP_NAME),..Default::default()};
-    eframe::run_native(APP_NAME,options,Box::new(move|_cc|Ok(Box::new(HubApp::new(config,path,rx,tx)))))
+    eframe::run_native(APP_NAME,options,Box::new(move|_cc|Ok(Box::new(HubApp::new(config,path,rx,tx,taskbar_snapshot,taskbar_actions)))))
 }
 #[cfg(test)]
 mod tests{
