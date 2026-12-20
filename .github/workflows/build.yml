@@ -62,6 +62,23 @@ jobs:
             throw "NSIS did not produce the installer"
           }
 
+      - name: Smoke-test silent install and uninstall
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "dist/Hub-your-buttery-Setup.exe").Path
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\Hub-your-buttery"
+          $exe = Join-Path $installDir "hub-your-buttery.exe"
+          $uninstaller = Join-Path $installDir "uninstall.exe"
+          $install = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Silent install failed with exit code $($install.ExitCode)" }
+          if (!(Test-Path $exe)) { throw "Installer did not place the application executable" }
+          if (!(Test-Path $uninstaller)) { throw "Installer did not create its uninstaller" }
+          $remove = Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -PassThru
+          if ($remove.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($remove.ExitCode)" }
+          if (Test-Path $exe) { throw "Uninstaller left the application executable behind" }
+          $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hub-your-buttery"
+          if (Test-Path $uninstallKey) { throw "Uninstaller left the Apps registry entry behind" }
+
       - name: Upload installer and executable
         uses: actions/upload-artifact@v4
         with:
