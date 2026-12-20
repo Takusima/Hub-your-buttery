@@ -57,7 +57,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          makensis installer/hub-your-buttery.nsi
+          makensis /NOCD installer/hub-your-buttery.nsi
           if (!(Test-Path "dist/Hub-your-buttery-Setup.exe")) {
             throw "NSIS did not produce the installer"
           }
