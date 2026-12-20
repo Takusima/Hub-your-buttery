@@ -8,18 +8,21 @@ use hidapi::{HidApi, HidDevice, MAX_REPORT_DESCRIPTOR_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 mod taskbar_widget;
+mod windows_pnp;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const APP_NAME: &str = "Hub-your-buttery";
-const SCAN_TIME: Duration = Duration::from_secs(30);
 const REPORT_BUFFER_SIZE: usize = 1024;
 const FEATURE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,17 +44,15 @@ struct SavedDevice {
     id: String, label: String, kind: DeviceKind, path: String, vendor_id: u16, product_id: u16,
     #[serde(default)]
     transport: DeviceTransport,
-    #[serde(default = "default_report_kind")] report_kind: ReportKind,
-    #[serde(default)] report_id: Option<u8>,
-    report_length: usize, byte_offset: usize,
-    #[serde(default)] input_has_report_ids: bool,
+    #[serde(default)]
+    battery_field: Option<HidBatteryField>,
     #[serde(skip)] battery: Option<u8>,
     #[serde(skip)] connected: bool,
+    #[serde(skip)] battery_source: Option<String>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 enum ReportKind { Input, Feature }
-fn default_report_kind() -> ReportKind { ReportKind::Input }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 enum DeviceKind { Mouse, Headset, Other }
 
@@ -60,6 +61,7 @@ enum DeviceTransport {
     #[default]
     Hid,
     BluetoothLe,
+    WindowsPnp,
 }
 #[derive(Debug, Clone)]
 struct HidCandidate {
@@ -68,18 +70,52 @@ struct HidCandidate {
 }
 #[derive(Debug, Clone)]
 struct ReportDefinition { report_id: Option<u8>, payload_length: usize }
-#[derive(Debug, Default)]
+
+#[derive(Debug, Clone, Default)]
 struct ReportLayout {
     has_report_ids: bool,
     input_reports: Vec<ReportDefinition>,
     feature_reports: Vec<ReportDefinition>,
+    battery_fields: Vec<HidBatteryField>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct HidBatteryField {
+    kind: ReportKind,
+    report_id: Option<u8>,
+    report_length: usize,
+    bit_offset: usize,
+    bit_size: u8,
+    logical_minimum: i32,
+    logical_maximum: i32,
+}
+
 #[derive(Debug, Clone)]
-struct CapturedReport { kind: ReportKind, report_id: Option<u8>, data: Vec<u8> }
+struct BatteryUpdate {
+    id: String,
+    percent: Option<u8>,
+    source: String,
+    connected: bool,
+}
+
 #[derive(Debug, Clone)]
-struct ByteCandidate { kind: ReportKind, report_id: Option<u8>, report_length: usize, offset: usize, hits: usize }
+struct PnpCandidate {
+    instance_id: String,
+    name: String,
+    percent: u8,
+}
+
 #[derive(Debug, Clone)]
-struct BatteryUpdate { id: String, percent: u8 }
+struct BleCandidate { address: String, name: String }
+
+#[derive(Debug)]
+enum UiMessage {
+    Candidates(Result<Vec<HidCandidate>, String>),
+    AutoDetected(Result<Vec<HidCandidate>, String>),
+    BleCandidates(Result<Vec<BleCandidate>, String>),
+    PnpCandidates(Result<Vec<PnpCandidate>, String>),
+    ChannelCheck(Result<(HidCandidate, ChannelCheckReport), String>),
+}
 #[derive(Debug, Clone)]
 struct BleCandidate { address: String, name: String }
 #[derive(Debug)]
@@ -100,7 +136,7 @@ struct ScanResult {
 enum AppPage { Overview, Devices, Connect, Settings }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnectionMode { Usb, BluetoothLe }
+enum ConnectionMode { Usb, BluetoothLe, WindowsBattery }
 
 #[derive(Debug, Default)]
 struct ChannelCheckReport {
@@ -108,6 +144,7 @@ struct ChannelCheckReport {
     feature_report_count: usize,
     input_frames: usize,
     feature_reads: usize,
+    layout: ReportLayout,
 }
 
 const BATTERY_LEVEL_UUID: uuid::Uuid = uuid::Uuid::from_u128(0x0000_2A19_0000_1000_8000_0080_5F9B_34FB);
@@ -148,16 +185,25 @@ fn start_ble_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Res
         .spawn(move || {
             use btleplug::api::{Central, Manager as _, Peripheral as _};
             use btleplug::platform::Manager;
+
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
                 Ok(runtime) => runtime,
-                Err(_) => return,
+                Err(error) => {
+                    log_event("ERROR", &format!("BLE runtime: {error}"));
+                    return;
+                }
             };
             runtime.block_on(async move {
                 let manager = match Manager::new().await {
                     Ok(manager) => manager,
-                    Err(_) => return,
+                    Err(error) => {
+                        log_event("ERROR", &format!("BLE manager: {error}"));
+                        return;
+                    }
                 };
+
                 loop {
+                    let mut found = false;
                     if let Ok(adapters) = manager.adapters().await {
                         'adapters: for adapter in adapters {
                             let Ok(peripherals) = adapter.peripherals().await else { continue; };
@@ -165,23 +211,62 @@ fn start_ble_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Res
                                 .find(|candidate| candidate.address().to_string().eq_ignore_ascii_case(&profile.path))
                             else { continue; };
 
+                            found = true;
                             let connected = peripheral.is_connected().await.unwrap_or(false);
-                            if !connected && peripheral.connect().await.is_err() { continue; }
+                            if !connected && peripheral.connect().await.is_err() {
+                                let _ = sender.send(BatteryUpdate {
+                                    id: profile.id.clone(),
+                                    percent: None,
+                                    source: "Bluetooth LE: устройство недоступно".to_owned(),
+                                    connected: false,
+                                });
+                                break 'adapters;
+                            }
+
                             if peripheral.discover_services().await.is_ok() {
                                 let battery = peripheral.characteristics().into_iter()
                                     .find(|characteristic| characteristic.uuid == BATTERY_LEVEL_UUID);
                                 if let Some(characteristic) = battery {
-                                    if let Ok(data) = peripheral.read(&characteristic).await {
-                                        if let Some(&level) = data.first().filter(|&&value| value <= 100) {
-                                            if sender.send(BatteryUpdate { id: profile.id.clone(), percent: level }).is_err() {
-                                                return;
-                                            }
+                                    match peripheral.read(&characteristic).await {
+                                        Ok(data) => {
+                                            let level = data.first().copied().filter(|value| *value <= 100);
+                                            let _ = sender.send(BatteryUpdate {
+                                                id: profile.id.clone(),
+                                                percent: level,
+                                                source: "Bluetooth GATT · 0x180F / 0x2A19".to_owned(),
+                                                connected: true,
+                                            });
+                                        }
+                                        Err(error) => {
+                                            log_event("WARN", &format!("BLE Battery Level read failed: {error}"));
+                                            let _ = sender.send(BatteryUpdate {
+                                                id: profile.id.clone(),
+                                                percent: None,
+                                                source: "Bluetooth LE: ошибка чтения Battery Level".to_owned(),
+                                                connected: true,
+                                            });
                                         }
                                     }
+                                } else {
+                                    let _ = sender.send(BatteryUpdate {
+                                        id: profile.id.clone(),
+                                        percent: None,
+                                        source: "Bluetooth LE: Battery Service не предоставлен".to_owned(),
+                                        connected: true,
+                                    });
                                 }
                             }
                             break 'adapters;
                         }
+                    }
+
+                    if !found {
+                        let _ = sender.send(BatteryUpdate {
+                            id: profile.id.clone(),
+                            percent: None,
+                            source: "Bluetooth LE: устройство не найдено".to_owned(),
+                            connected: false,
+                        });
                     }
                     tokio::time::sleep(Duration::from_secs(20)).await;
                 }
@@ -191,6 +276,83 @@ fn start_ble_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Res
     Ok(())
 }
 
+fn scan_windows_batteries() -> Result<Vec<PnpCandidate>> {
+    windows_pnp::scan_battery_devices()
+        .map(|devices| devices.into_iter().map(|device| PnpCandidate {
+            instance_id: device.instance_id,
+            name: device.name,
+            percent: device.percent,
+        }).collect())
+        .context("Не удалось прочитать Windows PnP BatteryLevel")
+}
+
+fn start_pnp_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<()> {
+    thread::Builder::new()
+        .name(format!("pnp-battery-{}", profile.id))
+        .spawn(move || loop {
+            let percent = windows_pnp::read_battery_level(&profile.path);
+            let update = BatteryUpdate {
+                id: profile.id.clone(),
+                percent,
+                source: "Windows PnP · DEVPKEY_Device_BatteryLevel".to_owned(),
+                connected: percent.is_some(),
+            };
+            if sender.send(update).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_secs(15));
+        })
+        .context("Не удалось запустить монитор Windows PnP")?;
+    Ok(())
+}
+
+fn log_path() -> Result<PathBuf> {
+    let dirs = ProjectDirs::from("com", "Takusima", "HubYourButtery")
+        .ok_or_else(|| anyhow!("Не удалось определить каталог данных"))?;
+    let directory = dirs.data_local_dir().join("logs");
+    fs::create_dir_all(&directory)?;
+    Ok(directory.join("app.log"))
+}
+
+fn log_event(level: &str, message: &str) {
+    let Ok(path) = log_path() else { return; };
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs()).unwrap_or_default();
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{timestamp} [{level}] {message}");
+    }
+}
+
+fn diagnostics_report(config: &AppConfig) -> String {
+    let mut report = format!(
+        "Hub-your-buttery {APP_VERSION}\nWindows device battery diagnostics\nGenerated at Unix time: {}\n\n",
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+    );
+    for device in &config.devices {
+        let transport = match device.transport {
+            DeviceTransport::Hid => "USB / 2.4 GHz HID",
+            DeviceTransport::BluetoothLe => "Bluetooth LE",
+            DeviceTransport::WindowsPnp => "Windows PnP",
+        };
+        let kind = match device.kind {
+            DeviceKind::Mouse => "Mouse",
+            DeviceKind::Headset => "Headset",
+            DeviceKind::Other => "Other",
+        };
+        let _ = writeln!(report, "Device: {}", device.label);
+        let _ = writeln!(report, "Type: {kind}; transport: {transport}");
+        if device.transport == DeviceTransport::Hid {
+            let _ = writeln!(report, "VID:PID: {:04X}:{:04X}", device.vendor_id, device.product_id);
+            let _ = writeln!(report, "HID Battery Strength field: {}", device.battery_field.is_some());
+        }
+        let _ = writeln!(report, "Connected: {}", device.connected);
+        let _ = writeln!(report, "Battery: {}", device.battery.map(|value| format!("{value}%")).unwrap_or_else(|| "not reported".to_owned()));
+        let _ = writeln!(report, "Source: {}", device.battery_source.as_deref().unwrap_or("not available"));
+        report.push('\n');
+    }
+    report.push_str("Privacy: instance paths, Bluetooth addresses, serial numbers and raw HID paths are omitted.\n");
+    report
+}
 #[cfg(windows)]
 fn play_notification_sound(custom_path: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
@@ -234,95 +396,279 @@ fn set_autostart(enabled:bool)->Result<()>{
     else if launcher.is_enabled()?{launcher.disable()?;}
     Ok(())
 }
-fn is_standard_pointer_or_keyboard(page:u16,usage:u16)->bool{
-    page==0x07 || (page==0x01 && matches!(usage,0x02|0x06))
+fn is_standard_keyboard(page: u16, usage: u16) -> bool {
+    page == 0x07 || (page == 0x01 && usage == 0x06)
 }
-fn enumerate_hid_candidates()->Result<Vec<HidCandidate>>{
-    let api=HidApi::new().context("HIDAPI не смогла перечислить устройства")?;
-    let mut out=Vec::new(); let mut seen=HashSet::new();
-    for info in api.device_list(){
-        if is_standard_pointer_or_keyboard(info.usage_page(),info.usage()){continue;}
-        let path=info.path().to_string_lossy().into_owned();
-        if path.is_empty()||!seen.insert(path.clone()){continue;}
-        out.push(HidCandidate{path,product_name:info.product_string().unwrap_or("HID устройство").to_owned(),
-            manufacturer:info.manufacturer_string().unwrap_or("").to_owned(),vendor_id:info.vendor_id(),
-            product_id:info.product_id(),usage_page:info.usage_page(),usage:info.usage()});
+
+fn enumerate_hid_candidates() -> Result<Vec<HidCandidate>> {
+    let api = HidApi::new().context("HIDAPI не смогла перечислить устройства")?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for info in api.device_list() {
+        // Keep Generic Desktop Mouse collections: some receivers expose battery data there.
+        if is_standard_keyboard(info.usage_page(), info.usage()) {
+            continue;
+        }
+        let path = info.path().to_string_lossy().into_owned();
+        if path.is_empty() || !seen.insert(path.clone()) {
+            continue;
+        }
+        out.push(HidCandidate {
+            path,
+            product_name: info.product_string().unwrap_or("HID устройство").to_owned(),
+            manufacturer: info.manufacturer_string().unwrap_or("").to_owned(),
+            vendor_id: info.vendor_id(),
+            product_id: info.product_id(),
+            usage_page: info.usage_page(),
+            usage: info.usage(),
+        });
     }
-    out.sort_by(|a,b|a.product_name.cmp(&b.product_name).then(a.vendor_id.cmp(&b.vendor_id)).then(a.product_id.cmp(&b.product_id)));
+    out.sort_by(|a, b| {
+        a.product_name.cmp(&b.product_name)
+            .then(a.vendor_id.cmp(&b.vendor_id))
+            .then(a.product_id.cmp(&b.product_id))
+    });
     Ok(out)
 }
-fn parse_report_descriptor(bytes:&[u8])->ReportLayout{
-    #[derive(Clone,Copy,Default)] struct Global{size:usize,count:usize,id:u8}
-    let mut layout=ReportLayout::default();let mut global=Global::default();let mut stack=Vec::<Global>::new();
-    let mut bits=BTreeMap::<(ReportKind,u8),usize>::new();let mut i=0;
-    while i<bytes.len(){
-        let prefix=bytes[i];i+=1;
-        if prefix==0xFE{if i+2>bytes.len(){break;}let n=bytes[i] as usize;i=i.saturating_add(2+n);continue;}
-        let n=match prefix&3{0=>0,1=>1,2=>2,_=>4};if i+n>bytes.len(){break;}
-        let mut v=0u32;for j in 0..n{v|=(bytes[i+j] as u32)<<(j*8);}i+=n;
-        let typ=(prefix>>2)&3;let tag=(prefix>>4)&15;
-        if typ==1{match tag{7=>global.size=v as usize,8=>{global.id=v as u8;layout.has_report_ids=true;},9=>global.count=v as usize,10=>stack.push(global),11=>if let Some(g)=stack.pop(){global=g;},_=>{}}}
-        else if typ==0{
-            let kind=match tag{8=>Some(ReportKind::Input),11=>Some(ReportKind::Feature),_=>None};
-            if let Some(k)=kind{let entry=bits.entry((k,global.id)).or_default();*entry=entry.saturating_add(global.size.saturating_mul(global.count));}
+
+fn parse_signed(value: u32, size: usize) -> i32 {
+    if size == 0 || size >= 4 {
+        value as i32
+    } else {
+        let bits = size * 8;
+        let sign_bit = 1u32 << (bits - 1);
+        if value & sign_bit != 0 {
+            (value | (!0u32 << bits)) as i32
+        } else {
+            value as i32
         }
     }
-    for ((kind,id),total) in bits{
-        let len=total.saturating_add(7)/8;if len==0||len>REPORT_BUFFER_SIZE-1{continue;}
-        let def=ReportDefinition{report_id:layout.has_report_ids.then_some(id),payload_length:len};
-        match kind{ReportKind::Input=>layout.input_reports.push(def),ReportKind::Feature=>layout.feature_reports.push(def)}
+}
+
+fn parse_report_descriptor(bytes: &[u8]) -> ReportLayout {
+    #[derive(Clone, Copy, Default)]
+    struct Global {
+        usage_page: u32,
+        logical_minimum: i32,
+        logical_maximum: i32,
+        report_size: usize,
+        report_count: usize,
+        report_id: u8,
     }
+    #[derive(Default)]
+    struct Local {
+        usages: Vec<u32>,
+        usage_minimum: Option<u32>,
+        usage_maximum: Option<u32>,
+    }
+
+    let mut layout = ReportLayout::default();
+    let mut global = Global::default();
+    let mut global_stack = Vec::<Global>::new();
+    let mut local = Local::default();
+    let mut bit_lengths = BTreeMap::<(ReportKind, u8), usize>::new();
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        let prefix = bytes[index];
+        index += 1;
+
+        if prefix == 0xFE {
+            if index + 2 > bytes.len() { break; }
+            let length = bytes[index] as usize;
+            index = index.saturating_add(2 + length);
+            continue;
+        }
+
+        let size = match prefix & 0x03 { 0 => 0, 1 => 1, 2 => 2, _ => 4 };
+        if index + size > bytes.len() { break; }
+        let mut value = 0u32;
+        for offset in 0..size {
+            value |= (bytes[index + offset] as u32) << (offset * 8);
+        }
+        index += size;
+
+        let item_type = (prefix >> 2) & 0x03;
+        let tag = (prefix >> 4) & 0x0F;
+
+        match item_type {
+            1 => {
+                match tag {
+                    0 => global.usage_page = value,
+                    1 => global.logical_minimum = parse_signed(value, size),
+                    2 => {
+                        global.logical_maximum = if global.logical_minimum < 0 {
+                            parse_signed(value, size)
+                        } else {
+                            value as i32
+                        };
+                    }
+                    7 => global.report_size = value as usize,
+                    8 => {
+                        global.report_id = value as u8;
+                        layout.has_report_ids = true;
+                    }
+                    9 => global.report_count = value as usize,
+                    10 => global_stack.push(global),
+                    11 => if let Some(saved) = global_stack.pop() { global = saved; },
+                    _ => {}
+                }
+            }
+            2 => match tag {
+                0 => local.usages.push(value),
+                1 => local.usage_minimum = Some(value),
+                2 => local.usage_maximum = Some(value),
+                _ => {}
+            },
+            0 => {
+                let kind = match tag {
+                    8 => Some(ReportKind::Input),
+                    11 => Some(ReportKind::Feature),
+                    _ => None,
+                };
+
+                if let Some(kind) = kind {
+                    let flags = value;
+                    let report_key = (kind, global.report_id);
+                    let bit_offset = *bit_lengths.get(&report_key).unwrap_or(&0);
+                    let item_bits = global.report_size.saturating_mul(global.report_count);
+
+                    // HID Usage Tables: Generic Device Controls (0x06), Battery Strength (0x20).
+                    // Trust only a descriptor-declared variable data field with a 0..100 logical range.
+                    if flags & 0x01 == 0
+                        && flags & 0x02 != 0
+                        && global.usage_page == 0x06
+                        && global.logical_minimum == 0
+                        && global.logical_maximum == 100
+                        && (1..=16).contains(&global.report_size)
+                    {
+                        let usage_index = local.usages.iter().position(|usage| {
+                            let usage_page = if *usage > 0xFFFF { (*usage >> 16) & 0xFFFF } else { global.usage_page };
+                            let usage_id = *usage & 0xFFFF;
+                            usage_page == 0x06 && usage_id == 0x20
+                        }).or_else(|| {
+                            match (local.usage_minimum, local.usage_maximum) {
+                                (Some(minimum), Some(maximum)) if minimum <= 0x20 && maximum >= 0x20 => Some((0x20 - minimum) as usize),
+                                _ => None,
+                            }
+                        });
+
+                        if let Some(usage_index) = usage_index.filter(|usage_index| *usage_index < global.report_count) {
+                            let field_offset = bit_offset.saturating_add(usage_index * global.report_size);
+                            layout.battery_fields.push(HidBatteryField {
+                                kind,
+                                report_id: layout.has_report_ids.then_some(global.report_id),
+                                report_length: 0,
+                                bit_offset: field_offset,
+                                bit_size: global.report_size as u8,
+                                logical_minimum: global.logical_minimum,
+                                logical_maximum: global.logical_maximum,
+                            });
+                        }
+                    }
+
+                    *bit_lengths.entry(report_key).or_default() = bit_offset.saturating_add(item_bits);
+                }
+                local = Local::default();
+            }
+            _ => {}
+        }
+    }
+
+    for ((kind, report_id), total_bits) in bit_lengths {
+        let payload_length = total_bits.saturating_add(7) / 8;
+        if payload_length == 0 || payload_length > REPORT_BUFFER_SIZE - 1 {
+            continue;
+        }
+        let definition = ReportDefinition {
+            report_id: layout.has_report_ids.then_some(report_id),
+            payload_length,
+        };
+        match kind {
+            ReportKind::Input => layout.input_reports.push(definition),
+            ReportKind::Feature => layout.feature_reports.push(definition),
+        }
+    }
+
+    for field in &mut layout.battery_fields {
+        field.report_length = match field.kind {
+            ReportKind::Input => layout.input_reports.iter().find(|r| r.report_id == field.report_id).map(|r| r.payload_length),
+            ReportKind::Feature => layout.feature_reports.iter().find(|r| r.report_id == field.report_id).map(|r| r.payload_length),
+        }.unwrap_or(0);
+    }
+    layout.battery_fields.retain(|field| field.report_length > 0);
     layout
 }
-fn read_report_layout(device:&HidDevice)->ReportLayout{
-    let mut descriptor=[0u8;MAX_REPORT_DESCRIPTOR_SIZE];
-    match device.get_report_descriptor(&mut descriptor){Ok(n)=>parse_report_descriptor(&descriptor[..n]),Err(_)=>ReportLayout::default()}
-}
-fn capture_reports(candidate:&HidCandidate)->Result<(ReportLayout,Vec<CapturedReport>)>{
-    let api=HidApi::new().context("Не удалось инициализировать HIDAPI")?;
-    let path=CString::new(candidate.path.as_bytes()).context("Некорректный HID path")?;
-    let device=api.open_path(&path).context("Не удалось открыть выбранный HID-интерфейс")?;
-    let layout=read_report_layout(&device);let mut buffer=[0u8;REPORT_BUFFER_SIZE];let mut frames=Vec::new();
-    let start=Instant::now();let mut next_feature=Instant::now();let mut input=true;
-    while start.elapsed()<SCAN_TIME&&frames.len()<5000{
-        if input{match device.read_timeout(&mut buffer,200){
-            Ok(n) if n>0=>{let (id,data)=if layout.has_report_ids{(Some(buffer[0]),buffer[1..n].to_vec())}else{(None,buffer[..n].to_vec())};if !data.is_empty(){frames.push(CapturedReport{kind:ReportKind::Input,report_id:id,data});}}
-            Ok(_)=>{},Err(_)=>input=false,
-        }}
-        if Instant::now()>=next_feature{
-            for report in &layout.feature_reports{
-                let mut feature=vec![0u8;report.payload_length+1];feature[0]=report.report_id.unwrap_or(0);
-                if let Ok(n)=device.get_feature_report(&mut feature){if n>1&&n<=feature.len(){frames.push(CapturedReport{kind:ReportKind::Feature,report_id:report.report_id,data:feature[1..n].to_vec()});}}
-            }
-            next_feature=Instant::now()+FEATURE_POLL_INTERVAL;
+
+fn read_report_layout(device: &HidDevice) -> ReportLayout {
+    let mut descriptor = [0u8; MAX_REPORT_DESCRIPTOR_SIZE];
+    match device.get_report_descriptor(&mut descriptor) {
+        Ok(length) => parse_report_descriptor(&descriptor[..length]),
+        Err(error) => {
+            log_event("WARN", &format!("Could not read HID report descriptor: {error}"));
+            ReportLayout::default()
         }
-        if !input{thread::sleep(Duration::from_millis(100));}
     }
-    Ok((layout,frames))
 }
-fn find_matching_bytes(frames:&[CapturedReport],current:u8)->Vec<ByteCandidate>{
-    let mut counts=BTreeMap::<(ReportKind,Option<u8>,usize,usize),usize>::new();
-    for frame in frames{for (offset,value) in frame.data.iter().copied().enumerate(){
-        if value<=100&&value.abs_diff(current)<=1{*counts.entry((frame.kind,frame.report_id,frame.data.len(),offset)).or_default()+=1;}
-    }}
-    let mut out:Vec<_>=counts.into_iter().filter(|(_,hits)|*hits>=3)
-        .map(|((kind,report_id,report_length,offset),hits)|ByteCandidate{kind,report_id,report_length,offset,hits}).collect();
-    out.sort_by(|a,b|b.hits.cmp(&a.hits).then(a.offset.cmp(&b.offset)));out
+
+fn extract_bits(data: &[u8], bit_offset: usize, bit_size: u8) -> Option<u32> {
+    if bit_size == 0 || bit_size > 32 { return None; }
+    let end = bit_offset.checked_add(bit_size as usize)?;
+    if end > data.len().checked_mul(8)? { return None; }
+    let mut value = 0u32;
+    for bit in 0..bit_size as usize {
+        let source_bit = bit_offset + bit;
+        let set = (data[source_bit / 8] >> (source_bit % 8)) & 1;
+        value |= (set as u32) << bit;
+    }
+    Some(value)
 }
+
+fn decode_battery_payload(field: &HidBatteryField, payload: &[u8]) -> Option<u8> {
+    if payload.len() < field.report_length
+        || field.logical_maximum <= field.logical_minimum
+    {
+        return None;
+    }
+    let raw = extract_bits(payload, field.bit_offset, field.bit_size)? as i32;
+    if raw < field.logical_minimum || raw > field.logical_maximum {
+        return None;
+    }
+    let range = (field.logical_maximum - field.logical_minimum) as i64;
+    let scaled = ((raw - field.logical_minimum) as i64 * 100 + range / 2) / range;
+    (0..=100).contains(&scaled).then_some(scaled as u8)
+}
+
+fn decode_hid_battery_report(
+    field: &HidBatteryField,
+    has_report_ids: bool,
+    report: &[u8],
+) -> Option<u8> {
+    let payload = if has_report_ids {
+        if report.first().copied() != field.report_id { return None; }
+        report.get(1..)?
+    } else {
+        report
+    };
+    decode_battery_payload(field, payload)
+}
+
 fn check_hid_channel(candidate: &HidCandidate) -> Result<ChannelCheckReport> {
     let api = HidApi::new().context("Не удалось инициализировать HIDAPI")?;
     let path = CString::new(candidate.path.as_bytes()).context("Некорректный HID path")?;
-    let device = api.open_path(&path).context("Не удалось открыть HID-интерфейс приёмника")?;
+    let device = api.open_path(&path).context("Не удалось открыть выбранный HID-интерфейс")?;
     let layout = read_report_layout(&device);
+
     let mut report = ChannelCheckReport {
         input_report_count: layout.input_reports.len(),
         feature_report_count: layout.feature_reports.len(),
+        layout,
         ..Default::default()
     };
 
     let started = Instant::now();
     let mut next_feature_read = Instant::now();
-    let mut input_available = !layout.input_reports.is_empty();
+    let mut input_available = !report.layout.input_reports.is_empty();
     let mut buffer = [0u8; REPORT_BUFFER_SIZE];
 
     while started.elapsed() < Duration::from_secs(5) {
@@ -335,7 +681,7 @@ fn check_hid_channel(candidate: &HidCandidate) -> Result<ChannelCheckReport> {
         }
 
         if Instant::now() >= next_feature_read {
-            for definition in &layout.feature_reports {
+            for definition in &report.layout.feature_reports {
                 let mut feature = vec![0u8; definition.payload_length + 1];
                 feature[0] = definition.report_id.unwrap_or(0);
                 if device.get_feature_report(&mut feature).is_ok() {
@@ -349,166 +695,414 @@ fn check_hid_channel(candidate: &HidCandidate) -> Result<ChannelCheckReport> {
             thread::sleep(Duration::from_millis(100));
         }
     }
-
     Ok(report)
 }
 
 fn channel_check_summary(candidate: &HidCandidate, report: &ChannelCheckReport) -> String {
-    let result = if report.input_frames > 0 {
-        format!("Канал связи подтверждён: получено HID Input-отчётов — {}.", report.input_frames)
+    let channel = if report.input_frames > 0 {
+        format!("Получено HID Input-отчётов: {}.", report.input_frames)
     } else if report.feature_reads > 0 {
-        format!("Канал связи отвечает: успешных чтений Feature Reports — {}.", report.feature_reads)
+        format!("Успешных чтений HID Feature: {}.", report.feature_reads)
     } else if report.input_report_count + report.feature_report_count > 0 {
-        "Интерфейс открыт, но данных не поступило. Во время проверки пошевели мышью или нажми кнопку устройства.".to_owned()
+        "Интерфейс найден, но во время проверки не получил данных. Перемести мышь или нажми кнопку.".to_owned()
     } else {
-        "Интерфейс открылся, но HID-отчёты не обнаружены. Этот канал пока нельзя подтвердить.".to_owned()
+        "Интерфейс открыт, но HID-отчёты не описаны.".to_owned()
     };
 
-    format!("{} · {} Input / {} Feature. {}", candidate.product_name,
-        report.input_report_count, report.feature_report_count, result)
+    let battery = if report.layout.battery_fields.is_empty() {
+        "Стандартное поле Battery Strength не найдено; процент из этих отчётов читать нельзя."
+    } else {
+        "В HID-дескрипторе найдено стандартное поле Battery Strength (Usage Page 0x06, Usage 0x20)."
+    };
+    format!("{} · VID:PID {:04X}:{:04X}. {} {}", candidate.product_name, candidate.vendor_id, candidate.product_id, channel, battery)
 }
 
-fn monitor_open_device(handle:&HidDevice,profile:&SavedDevice,sender:&Sender<BatteryUpdate>){
-    let mut last=None;
-    loop{
-        let value=match profile.report_kind{
-            ReportKind::Input=>{
-                let mut b=[0u8;REPORT_BUFFER_SIZE];
-                match handle.read_timeout(&mut b,1000){
-                    Ok(0)=>continue,Ok(n)=>{
-                        let data=if profile.input_has_report_ids{if Some(b[0])!=profile.report_id{continue;}&b[1..n]}else{&b[..n]};
-                        if data.len()!=profile.report_length{continue;}data.get(profile.byte_offset).copied()
-                    },Err(_)=>return,
+fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sender<BatteryUpdate>) {
+    let Some(field) = profile.battery_field.as_ref() else { return; };
+    let mut last_value = None;
+    loop {
+        let percent = match field.kind {
+            ReportKind::Input => {
+                let mut buffer = [0u8; REPORT_BUFFER_SIZE];
+                match handle.read_timeout(&mut buffer, 1000) {
+                    Ok(0) => continue,
+                    Ok(length) => decode_hid_battery_report(field, field.report_id.is_some(), &buffer[..length]),
+                    Err(_) => return,
                 }
             }
-            ReportKind::Feature=>{
-                let mut b=vec![0u8;profile.report_length+1];b[0]=profile.report_id.unwrap_or(0);
-                match handle.get_feature_report(&mut b){
-                    Ok(n) if n>1&&n<=b.len()=>{let data=&b[1..n];if data.len()!=profile.report_length{thread::sleep(FEATURE_POLL_INTERVAL);continue;}data.get(profile.byte_offset).copied()}
-                    Ok(_)=>{thread::sleep(FEATURE_POLL_INTERVAL);continue;},Err(_)=>return,
+            ReportKind::Feature => {
+                let mut buffer = vec![0u8; field.report_length + 1];
+                buffer[0] = field.report_id.unwrap_or(0);
+                match handle.get_feature_report(&mut buffer) {
+                    Ok(length) if length > 1 && length <= buffer.len() => {
+                        decode_battery_payload(field, &buffer[1..length])
+                    }
+                    Ok(_) => None,
+                    Err(_) => return,
                 }
             }
         };
-        let Some(value)=value else{continue;};if value>100||last==Some(value){if profile.report_kind==ReportKind::Feature{thread::sleep(FEATURE_POLL_INTERVAL);}continue;}
-        if sender.send(BatteryUpdate{id:profile.id.clone(),percent:value}).is_err(){return;}last=Some(value);
-        if profile.report_kind==ReportKind::Feature{thread::sleep(FEATURE_POLL_INTERVAL);}
+
+        if let Some(value) = percent {
+            if last_value != Some(value) {
+                let _ = sender.send(BatteryUpdate {
+                    id: profile.id.clone(),
+                    percent: Some(value),
+                    source: "USB / 2,4 ГГц HID · Battery Strength".to_owned(),
+                    connected: true,
+                });
+                log_event("INFO", &format!("HID battery update {:04X}:{:04X}: {value}%", profile.vendor_id, profile.product_id));
+                last_value = Some(value);
+            }
+        }
+        if field.kind == ReportKind::Feature {
+            thread::sleep(FEATURE_POLL_INTERVAL);
+        }
     }
-}
-fn start_monitor(profile:SavedDevice,sender:Sender<BatteryUpdate>)->Result<()>{
-    thread::Builder::new().name(format!("battery-{:04x}-{:04x}",profile.vendor_id,profile.product_id)).spawn(move||loop{
-        let mut api=match HidApi::new(){Ok(x)=>x,Err(_)=>{thread::sleep(Duration::from_secs(3));continue;}};let _=api.refresh_devices();
-        let path=match CString::new(profile.path.as_bytes()){Ok(x)=>x,Err(_)=>return};
-        let handle=match api.open_path(&path){Ok(x)=>x,Err(_)=>{thread::sleep(Duration::from_secs(3));continue;}};
-        monitor_open_device(&handle,&profile,&sender);drop(handle);drop(api);thread::sleep(Duration::from_secs(2));
-    }).context("Не удалось запустить монитор батареи")?;Ok(())
 }
 
-struct HubApp{
-    config:AppConfig,path:PathBuf,page:AppPage,connection_mode:ConnectionMode,
-    candidates:Vec<HidCandidate>,selected:usize,kind:usize,label:String,
-    channel_checking:bool,channel_check_result:Option<String>,pending_remove:Option<String>,
-    ble_candidates:Vec<BleCandidate>,selected_ble:usize,ble_scanning:bool,
-    known_paths:HashSet<String>,last_auto_scan:Instant,
-    newly_detected:Vec<HidCandidate>,
-    last_detected_count:usize,
-    last_scan_at:Option<Instant>,
-    known_percent:String,byte_candidates:Vec<ByteCandidate>,selected_byte:usize,
-    pending:Option<(HidCandidate,bool)>,status:String,scanning:bool,
-    battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
-    ui_rx:Receiver<UiMessage>,ui_tx:Sender<UiMessage>,monitor_started:HashSet<String>,
-    taskbar_snapshot:Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
-    taskbar_actions:Receiver<taskbar_widget::TaskbarAction>,
-    exiting:bool,
-    window_hidden:bool,
-}
-impl HubApp{
-    fn new(config:AppConfig,path:PathBuf,battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
-        taskbar_snapshot:Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,taskbar_actions:Receiver<taskbar_widget::TaskbarAction>)->Self{
-        let (ui_tx,ui_rx)=mpsc::channel();
-        let initial=enumerate_hid_candidates().unwrap_or_default();
-        let known_paths=initial.iter().map(|candidate|candidate.path.clone()).collect();
-        let initial_count=initial.len();
-        let mut app=Self{config,path,page:AppPage::Overview,connection_mode:ConnectionMode::Usb,
-            candidates:initial,selected:0,kind:0,label:String::new(),
-            channel_checking:false,channel_check_result:None,pending_remove:None,
-            ble_candidates:Vec::new(),selected_ble:0,ble_scanning:false,known_paths,last_auto_scan:Instant::now(),
-            newly_detected:Vec::new(),last_detected_count:initial_count,last_scan_at:None,
-            known_percent:"80".into(),byte_candidates:Vec::new(),selected_byte:0,pending:None,status:"Готово".into(),scanning:false,
-            battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new(),taskbar_snapshot,taskbar_actions,exiting:false,window_hidden:false};
-        for device in app.config.devices.clone(){app.start_device_monitor(device);}app
+fn start_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<()> {
+    if profile.battery_field.is_none() {
+        return Err(anyhow!("Для этого старого HID-профиля нет подтверждённого поля Battery Strength. Удали его и проверь устройство заново."));
     }
-    fn start_device_monitor(&mut self,device:SavedDevice){
-        if self.monitor_started.insert(device.id.clone()){
-            let result=match device.transport {
-                DeviceTransport::Hid=>start_monitor(device,self.battery_tx.clone()),
-                DeviceTransport::BluetoothLe=>start_ble_monitor(device,self.battery_tx.clone()),
+    thread::Builder::new()
+        .name(format!("battery-{:04x}-{:04x}", profile.vendor_id, profile.product_id))
+        .spawn(move || loop {
+            let api = match HidApi::new() {
+                Ok(api) => api,
+                Err(error) => {
+                    log_event("ERROR", &format!("HID enumeration failed: {error}"));
+                    thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
             };
-            if let Err(e)=result{self.status=format!("Ошибка запуска мониторинга: {e:#}");}
+            let path = match CString::new(profile.path.as_bytes()) {
+                Ok(path) => path,
+                Err(_) => return,
+            };
+            let handle = match api.open_path(&path) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    let _ = sender.send(BatteryUpdate {
+                        id: profile.id.clone(),
+                        percent: None,
+                        source: "HID: устройство отключено или интерфейс недоступен".to_owned(),
+                        connected: false,
+                    });
+                    thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
+            };
+
+            let _ = sender.send(BatteryUpdate {
+                id: profile.id.clone(),
+                percent: None,
+                source: "HID: устройство подключено, ожидаю Battery Strength".to_owned(),
+                connected: true,
+            });
+            monitor_open_device(&handle, &profile, &sender);
+            let _ = sender.send(BatteryUpdate {
+                id: profile.id.clone(),
+                percent: None,
+                source: "HID: соединение потеряно".to_owned(),
+                connected: false,
+            });
+            drop(handle);
+            drop(api);
+            thread::sleep(Duration::from_secs(2));
+        })
+        .context("Не удалось запустить монитор HID")?;
+    Ok(())
+}
+
+fn open_log_file() -> Result<()> {
+    let path = log_path()?;
+    #[cfg(windows)]
+    {
+        Command::new("notepad.exe").arg(path).spawn()
+            .context("Не удалось открыть журнал в Блокноте")?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        return Err(anyhow!("Открытие журнала через Блокнот доступно только в Windows"));
+    }
+    Ok(())
+}
+struct HubApp {
+    config: AppConfig,
+    path: PathBuf,
+    page: AppPage,
+    connection_mode: ConnectionMode,
+    candidates: Vec<HidCandidate>,
+    selected: usize,
+    kind: usize,
+    label: String,
+    channel_checking: bool,
+    channel_check_result: Option<String>,
+    pending_hid: Option<(HidCandidate, HidBatteryField)>,
+    pending_remove: Option<String>,
+    ble_candidates: Vec<BleCandidate>,
+    selected_ble: usize,
+    ble_scanning: bool,
+    pnp_candidates: Vec<PnpCandidate>,
+    selected_pnp: usize,
+    pnp_scanning: bool,
+    known_paths: HashSet<String>,
+    last_auto_scan: Instant,
+    newly_detected: Vec<HidCandidate>,
+    last_detected_count: usize,
+    last_scan_at: Option<Instant>,
+    status: String,
+    battery_rx: Receiver<BatteryUpdate>,
+    battery_tx: Sender<BatteryUpdate>,
+    ui_rx: Receiver<UiMessage>,
+    ui_tx: Sender<UiMessage>,
+    monitor_started: HashSet<String>,
+    taskbar_snapshot: Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
+    taskbar_actions: Receiver<taskbar_widget::TaskbarAction>,
+    exiting: bool,
+    window_hidden: bool,
+}
+
+impl HubApp {
+    fn new(
+        config: AppConfig,
+        path: PathBuf,
+        battery_rx: Receiver<BatteryUpdate>,
+        battery_tx: Sender<BatteryUpdate>,
+        taskbar_snapshot: Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
+        taskbar_actions: Receiver<taskbar_widget::TaskbarAction>,
+    ) -> Self {
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let initial = enumerate_hid_candidates().unwrap_or_default();
+        let known_paths = initial.iter().map(|candidate| candidate.path.clone()).collect();
+        let initial_count = initial.len();
+        let mut app = Self {
+            config,
+            path,
+            page: AppPage::Overview,
+            connection_mode: ConnectionMode::Usb,
+            candidates: initial,
+            selected: 0,
+            kind: 0,
+            label: String::new(),
+            channel_checking: false,
+            channel_check_result: None,
+            pending_hid: None,
+            pending_remove: None,
+            ble_candidates: Vec::new(),
+            selected_ble: 0,
+            ble_scanning: false,
+            pnp_candidates: Vec::new(),
+            selected_pnp: 0,
+            pnp_scanning: false,
+            known_paths,
+            last_auto_scan: Instant::now(),
+            newly_detected: Vec::new(),
+            last_detected_count: initial_count,
+            last_scan_at: None,
+            status: "Готово".to_owned(),
+            battery_rx,
+            battery_tx,
+            ui_rx,
+            ui_tx,
+            monitor_started: HashSet::new(),
+            taskbar_snapshot,
+            taskbar_actions,
+            exiting: false,
+            window_hidden: false,
+        };
+        for device in app.config.devices.clone() {
+            app.start_device_monitor(device);
+        }
+        app
+    }
+
+    fn selected_kind(&self) -> DeviceKind {
+        match self.kind {
+            0 => DeviceKind::Mouse,
+            1 => DeviceKind::Headset,
+            _ => DeviceKind::Other,
         }
     }
-    fn play_sound(&self){if self.config.sound_enabled{play_notification_sound(self.config.sound_path.as_deref());}}
-    fn scan_bluetooth(&mut self){
-        if self.ble_scanning{return;}
-        self.ble_scanning=true;self.status="Поиск Bluetooth LE-устройств…".into();
-        let tx=self.ui_tx.clone();
-        thread::spawn(move||{let result=scan_ble_candidates().map_err(|error|format!("{error:#}"));let _=tx.send(UiMessage::BleCandidates(result));});
-    }
-    fn add_ble_device(&mut self){
-        let Some(candidate)=self.ble_candidates.get(self.selected_ble).cloned()else{self.status="Сначала выбери Bluetooth LE-устройство".into();return;};
-        if self.config.devices.iter().any(|device|device.path.eq_ignore_ascii_case(&candidate.address)){
-            self.status="Это Bluetooth-устройство уже добавлено".into();return;
+
+    fn start_device_monitor(&mut self, device: SavedDevice) {
+        if self.monitor_started.insert(device.id.clone()) {
+            let result = match device.transport {
+                DeviceTransport::Hid => start_monitor(device, self.battery_tx.clone()),
+                DeviceTransport::BluetoothLe => start_ble_monitor(device, self.battery_tx.clone()),
+                DeviceTransport::WindowsPnp => start_pnp_monitor(device, self.battery_tx.clone()),
+            };
+            if let Err(error) = result {
+                self.status = format!("Не удалось запустить мониторинг: {error:#}");
+                log_event("ERROR", &format!("Monitor startup failed: {error:#}"));
+            }
         }
-        let name=candidate.name.to_lowercase();
-        let kind=if name.contains("head")||name.contains("buds")||name.contains("ear")||name.contains("sound")||name.contains("zone"){DeviceKind::Headset}else{DeviceKind::Other};
-        let device=SavedDevice{id:format!("ble-{}",candidate.address.replace(':',"")),label:candidate.name,kind,
-            path:candidate.address,vendor_id:0,product_id:0,transport:DeviceTransport::BluetoothLe,
-            report_kind:ReportKind::Feature,report_id:None,report_length:1,byte_offset:0,input_has_report_ids:false,battery:None,connected:false};
-        self.config.devices.push(device.clone());self.save();self.start_device_monitor(device);self.play_sound();
-        self.status="Bluetooth LE-устройство добавлено. Ожидаю стандартный Battery Service (2A19)…".into();
     }
-    fn save(&mut self){if let Err(e)=save_config(&self.path,&self.config){self.status=format!("Не удалось сохранить настройки: {e:#}");}}
-    fn refresh_devices(&mut self){
-        self.status="Поиск HID-интерфейсов…".into();let tx=self.ui_tx.clone();
-        thread::spawn(move||{let result=enumerate_hid_candidates().map_err(|e|format!("{e:#}"));let _=tx.send(UiMessage::Candidates(result));});
+
+    fn play_sound(&self) {
+        if self.config.sound_enabled {
+            play_notification_sound(self.config.sound_path.as_deref());
+        }
     }
+
+    fn scan_bluetooth(&mut self) {
+        if self.ble_scanning { return; }
+        self.ble_scanning = true;
+        self.status = "Поиск Bluetooth LE-устройств…".to_owned();
+        let tx = self.ui_tx.clone();
+        thread::spawn(move || {
+            let result = scan_ble_candidates().map_err(|error| format!("{error:#}"));
+            let _ = tx.send(UiMessage::BleCandidates(result));
+        });
+    }
+
+    fn add_ble_device(&mut self) {
+        let Some(candidate) = self.ble_candidates.get(self.selected_ble).cloned() else {
+            self.status = "Сначала выбери Bluetooth LE-устройство".to_owned();
+            return;
+        };
+        if self.config.devices.iter().any(|device| {
+            device.transport == DeviceTransport::BluetoothLe && device.path.eq_ignore_ascii_case(&candidate.address)
+        }) {
+            self.status = "Это Bluetooth LE-устройство уже добавлено".to_owned();
+            return;
+        }
+        let id = format!("ble-{}", candidate.address.replace(':', ""));
+        let device = SavedDevice {
+            id,
+            label: if self.label.trim().is_empty() { candidate.name } else { self.label.trim().to_owned() },
+            kind: self.selected_kind(),
+            path: candidate.address,
+            vendor_id: 0,
+            product_id: 0,
+            transport: DeviceTransport::BluetoothLe,
+            battery_field: None,
+            battery: None,
+            connected: false,
+            battery_source: None,
+        };
+        self.config.devices.push(device.clone());
+        self.save();
+        self.start_device_monitor(device);
+        self.play_sound();
+        self.status = "Устройство добавлено. Жду стандартный Battery Service 0x180F / 0x2A19.".to_owned();
+    }
+
+    fn scan_windows_batteries(&mut self) {
+        if self.pnp_scanning { return; }
+        self.pnp_scanning = true;
+        self.status = "Поиск устройств с батарейным свойством Windows…".to_owned();
+        let tx = self.ui_tx.clone();
+        thread::spawn(move || {
+            let result = scan_windows_batteries().map_err(|error| format!("{error:#}"));
+            let _ = tx.send(UiMessage::PnpCandidates(result));
+        });
+    }
+
+    fn add_pnp_device(&mut self) {
+        let Some(candidate) = self.pnp_candidates.get(self.selected_pnp).cloned() else {
+            self.status = "Сначала найди устройство Windows с батарейным свойством".to_owned();
+            return;
+        };
+        if self.config.devices.iter().any(|device| {
+            device.transport == DeviceTransport::WindowsPnp && device.path.eq_ignore_ascii_case(&candidate.instance_id)
+        }) {
+            self.status = "Это PnP-устройство уже добавлено".to_owned();
+            return;
+        }
+        let id = format!("pnp-{:016x}", candidate.instance_id.to_lowercase().bytes()
+            .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
+        let device = SavedDevice {
+            id,
+            label: if self.label.trim().is_empty() { candidate.name } else { self.label.trim().to_owned() },
+            kind: self.selected_kind(),
+            path: candidate.instance_id,
+            vendor_id: 0,
+            product_id: 0,
+            transport: DeviceTransport::WindowsPnp,
+            battery_field: None,
+            battery: Some(candidate.percent),
+            connected: true,
+            battery_source: Some("Windows PnP · DEVPKEY_Device_BatteryLevel".to_owned()),
+        };
+        self.config.devices.push(device.clone());
+        self.save();
+        self.start_device_monitor(device);
+        self.play_sound();
+        self.status = format!("Устройство добавлено. Windows сообщает {}%.", candidate.percent);
+    }
+
+    fn save(&mut self) {
+        if let Err(error) = save_config(&self.path, &self.config) {
+            self.status = format!("Не удалось сохранить настройки: {error:#}");
+            log_event("ERROR", &format!("Configuration save failed: {error:#}"));
+        }
+    }
+
+    fn refresh_devices(&mut self) {
+        self.status = "Поиск HID-интерфейсов…".to_owned();
+        self.pending_hid = None;
+        self.channel_check_result = None;
+        let tx = self.ui_tx.clone();
+        thread::spawn(move || {
+            let result = enumerate_hid_candidates().map_err(|error| format!("{error:#}"));
+            let _ = tx.send(UiMessage::Candidates(result));
+        });
+    }
+
     fn begin_channel_check(&mut self) {
         let Some(candidate) = self.candidates.get(self.selected).cloned() else {
-            self.status = "Сначала найди HID-интерфейсы приёмника.".into();
+            self.status = "Сначала найди HID-интерфейсы приёмника.".to_owned();
             return;
         };
         self.channel_checking = true;
+        self.pending_hid = None;
         self.channel_check_result = None;
-        self.status = "Проверка HID-канала связи: перемести мышь или нажми кнопку устройства.".into();
+        self.status = "Проверяю HID-канал. Во время проверки пошевели мышью или нажми кнопку.".to_owned();
         let sender = self.ui_tx.clone();
         thread::spawn(move || {
             let result = check_hid_channel(&candidate)
-                .map(|report| channel_check_summary(&candidate, &report))
+                .map(|report| (candidate, report))
                 .map_err(|error| format!("{error:#}"));
             let _ = sender.send(UiMessage::ChannelCheck(result));
         });
     }
 
-    fn begin_scan(&mut self){
-        let Some(candidate)=self.candidates.get(self.selected).cloned()else{self.status="Сначала найди HID-интерфейсы".into();return;};
-        let percent=match self.known_percent.trim().parse::<u8>(){Ok(x) if x<=100=>x,_=>{self.status="Введи заряд от 0 до 100".into();return;}};
-        if self.config.devices.iter().any(|d|d.path==candidate.path){self.status="Этот интерфейс уже добавлен".into();return;}
-        self.scanning=true;self.byte_candidates.clear();self.status="Сканирование 30 секунд: выключи и снова включи устройство…".into();
-        let tx=self.ui_tx.clone();thread::spawn(move||{
-            let result=capture_reports(&candidate);
-            let wrapped=match result{
-                Ok((layout,frames))=>ScanResult{selected:candidate,current_percent:percent,layout,frames,error:None},
-                Err(e)=>ScanResult{selected:candidate,current_percent:percent,layout:ReportLayout::default(),frames:Vec::new(),error:Some(format!("{e:#}"))},
-            };let _=tx.send(UiMessage::Scan(wrapped));
-        });
-    }
-    fn finish_scan(&mut self,result:ScanResult){
-        self.scanning=false;if let Some(e)=result.error{self.status=format!("Ошибка сканирования: {e}");return;}
-        self.byte_candidates=find_matching_bytes(&result.frames,result.current_percent);
-        if self.byte_candidates.is_empty(){self.status="Устойчивое поле заряда не найдено. Возможно, устройство использует фирменный протокол или Bluetooth GATT.".into();return;}
-        self.pending=Some((result.selected.clone(),result.layout.has_report_ids));
-        self.label=if result.selected.product_name.is_empty(){"Устройство".into()}else{result.selected.product_name};
-        self.known_percent=result.current_percent.to_string();self.selected_byte=0;
-        self.status="Выбери поле, затем нажми «Сохранить устройство».".into();
+    fn add_checked_hid_device(&mut self) {
+        let Some((candidate, battery_field)) = self.pending_hid.clone() else {
+            self.status = "Сначала проверь HID-интерфейс и найди Battery Strength.".to_owned();
+            return;
+        };
+        if self.config.devices.iter().any(|device| device.transport == DeviceTransport::Hid && device.path == candidate.path) {
+            self.status = "Этот HID-интерфейс уже добавлен.".to_owned();
+            return;
+        }
+        let id = format!("{:04x}{:04x}-{:016x}", candidate.vendor_id, candidate.product_id,
+            candidate.path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
+        let label = if self.label.trim().is_empty() { candidate.product_name.clone() } else { self.label.trim().to_owned() };
+        let device = SavedDevice {
+            id,
+            label,
+            kind: self.selected_kind(),
+            path: candidate.path,
+            vendor_id: candidate.vendor_id,
+            product_id: candidate.product_id,
+            transport: DeviceTransport::Hid,
+            battery_field: Some(battery_field),
+            battery: None,
+            connected: true,
+            battery_source: Some("HID Battery Strength".to_owned()),
+        };
+        self.config.devices.push(device.clone());
+        self.save();
+        self.start_device_monitor(device);
+        self.play_sound();
+        self.pending_hid = None;
+        self.label.clear();
+        self.status = "Устройство сохранено. Заряд будет показываться только при чтении поля Battery Strength.".to_owned();
+        self.page = AppPage::Devices;
     }
 }
 fn apply_ui_theme(ctx: &egui::Context) {
@@ -652,6 +1246,7 @@ impl HubApp {
                                 let transport = match device.transport {
                                     DeviceTransport::Hid => "USB / 2,4 ГГц",
                                     DeviceTransport::BluetoothLe => "Bluetooth LE",
+                                    DeviceTransport::WindowsPnp => "Windows Battery API",
                                 };
                                 ui.label(format!("{kind} · {transport}"));
                                 if device.transport == DeviceTransport::Hid {
@@ -659,9 +1254,12 @@ impl HubApp {
                                 }
                                 ui.label(if device.battery.is_some() {
                                     "Получено значение заряда"
+                                } else if device.connected {
+                                    "Подключено, заряд не предоставлен"
                                 } else {
-                                    "Ожидание данных о батарее"
+                                    "Нет данных о заряде"
                                 });
+                                ui.label(device.battery_source.as_deref().unwrap_or("Источник ещё не определён"));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.heading(device.battery.map(|value| format!("{value}%"))
@@ -708,192 +1306,89 @@ impl HubApp {
     }
 
     fn show_connect(&mut self, ui: &mut egui::Ui) {
-        section_intro(ui, "Подключение", "Выбери способ связи и следуй шагам мастера.");
+        section_intro(ui, "Подключение", "Выбери тип устройства и способ получения настоящего показателя заряда.");
 
+        ui.horizontal(|ui| {
+            ui.label("Тип устройства");
+            egui::ComboBox::from_id_salt("device-kind")
+                .selected_text(["Мышь", "Гарнитура", "Другое"][self.kind.min(2)])
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.kind, 0, "Мышь");
+                    ui.selectable_value(&mut self.kind, 1, "Гарнитура");
+                    ui.selectable_value(&mut self.kind, 2, "Другое");
+                });
+        });
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.connection_mode, ConnectionMode::Usb, "USB / 2,4 ГГц");
             ui.selectable_value(&mut self.connection_mode, ConnectionMode::BluetoothLe, "Bluetooth LE");
+            ui.selectable_value(&mut self.connection_mode, ConnectionMode::WindowsBattery, "Данные Windows");
         });
         ui.separator();
 
         match self.connection_mode {
             ConnectionMode::Usb => {
-                ui.heading("Шаг 1. Найти приёмник");
-                ui.label("Подключи USB-ресивер. Выбери его интерфейс из списка ниже.");
+                ui.heading("USB / 2,4 ГГц ресивер");
+                ui.label("Подключи ресивер и выбери его HID-интерфейс. Проверка выполняет только чтение.");
                 ui.horizontal(|ui| {
-                    if primary_action(ui, "Найти HID-интерфейсы", !self.scanning && !self.channel_checking).clicked() {
+                    if primary_action(ui, "Найти HID-интерфейсы", !self.channel_checking).clicked() {
                         self.refresh_devices();
                     }
-                    ui.label(format!("Найдено: {}", self.candidates.len()));
                     if self.channel_checking { ui.spinner(); }
+                    ui.label(format!("Найдено: {}", self.candidates.len()));
                 });
 
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("РЕЗУЛЬТАТ ПОИСКА").small().strong()
-                                .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
-                            ui.heading(format!("{} интерфейсов", self.last_detected_count));
-                            ui.label(format!("В списке профилей: {}", self.config.devices.len()));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.vertical(|ui| {
-                                ui.label("Новые интерфейсы");
-                                ui.heading(self.newly_detected.len().to_string());
-                                ui.label("с последнего поиска");
-                            });
-                        });
-                    });
-                    if let Some(last_scan) = self.last_scan_at {
-                        ui.label(format!("Последнее обновление: {} сек. назад", last_scan.elapsed().as_secs()));
-                    } else {
-                        ui.label("Ожидание первого обновления списка.");
-                    }
-                    if !self.newly_detected.is_empty() {
-                        ui.separator();
-                        ui.strong("Что добавилось");
-                        for candidate in self.newly_detected.iter().take(6) {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("НОВОЕ").small().strong()
-                                    .color(ui.visuals().selection.stroke.color));
-                                ui.label(&candidate.product_name);
-                                ui.label(format!("{:04X}:{:04X}", candidate.vendor_id, candidate.product_id));
-                                ui.label(format!("Usage {:04X}:{:04X}", candidate.usage_page, candidate.usage));
-                            });
-                        }
-                        if self.newly_detected.len() > 6 {
-                            ui.label(format!("И ещё {} интерфейсов…", self.newly_detected.len() - 6));
-                        }
-                    } else if self.last_scan_at.is_some() {
-                        ui.label("Новых интерфейсов с прошлого поиска нет.");
-                    }
-                });
-
-                let selected_name = self.candidates.get(self.selected)
-                    .map(|candidate| format!("{} · {:04X}:{:04X}", candidate.product_name, candidate.vendor_id, candidate.product_id))
-                    .unwrap_or_else(|| "Интерфейс не выбран".to_owned());
-                egui::ComboBox::from_id_salt("receiver-interface")
-                    .selected_text(selected_name)
-                    .width(ui.available_width().min(430.0))
-                    .show_ui(ui, |ui| {
-                        for (index, candidate) in self.candidates.iter().enumerate() {
-                            ui.selectable_value(&mut self.selected, index,
-                                format!("{} · {:04X}:{:04X} · usage {:04X}:{:04X}",
-                                    candidate.product_name, candidate.vendor_id, candidate.product_id,
-                                    candidate.usage_page, candidate.usage));
-                        }
-                    });
-
-                ui.add_space(10.0);
-                ui.heading("Шаг 2. Проверить канал связи");
-                ui.label("Проверка откроет HID-интерфейс и попробует получить отчёты. Ничего не записывает в устройство.");
-                ui.label("Во время проверки перемести мышь или нажми кнопку гарнитуры.");
-                ui.horizontal(|ui| {
-                    if primary_action(ui, "Проверить канал связи", !self.channel_checking && !self.scanning && self.candidates.get(self.selected).is_some()).clicked() {
-                        self.begin_channel_check();
-                    }
-                    if self.channel_checking {
-                        ui.spinner();
-                        ui.label("Проверяю 5 секунд…");
-                    }
-                });
-                if let Some(result) = &self.channel_check_result {
-                    ui.group(|ui| {
-                        ui.strong("Результат проверки");
-                        ui.label(result);
-                    });
-                }
-
-                ui.add_space(10.0);
-                ui.heading("Шаг 3. Найти показатель заряда");
-                ui.horizontal(|ui| {
-                    ui.label("Текущий заряд, известный тебе:");
-                    ui.add(egui::TextEdit::singleline(&mut self.known_percent).desired_width(52.0));
-                    ui.label("%");
-                });
-                ui.label("Укажи реальный процент заряда устройства. Во время сканирования выключи и снова включи его.");
-                ui.horizontal(|ui| {
-                    if primary_action(ui, "Сканировать заряд · 30 секунд", !self.scanning && !self.channel_checking && self.candidates.get(self.selected).is_some()).clicked() {
-                        self.begin_scan();
-                    }
-                    if self.scanning {
-                        ui.spinner();
-                        ui.label("Сбор HID-отчётов…");
-                    }
-                });
-
-                if !self.byte_candidates.is_empty() {
-                    ui.separator();
-                    ui.heading("Найденные поля");
-                    ui.label("Это кандидаты, а не подтверждённые значения батареи. После добавления проверь изменение при зарядке и разрядке.");
-                    egui::ComboBox::from_id_salt("battery-field")
-                        .selected_text({
-                            let candidate = &self.byte_candidates[self.selected_byte.min(self.byte_candidates.len() - 1)];
-                            format!("{:?} · report {:?} · byte {}", candidate.kind, candidate.report_id, candidate.offset)
-                        })
+                if !self.candidates.is_empty() {
+                    let selected_name = self.candidates.get(self.selected)
+                        .map(|candidate| format!("{} · {:04X}:{:04X}", candidate.product_name, candidate.vendor_id, candidate.product_id))
+                        .unwrap_or_else(|| "Интерфейс не выбран".to_owned());
+                    egui::ComboBox::from_id_salt("receiver-interface")
+                        .selected_text(selected_name)
+                        .width(ui.available_width().min(560.0))
                         .show_ui(ui, |ui| {
-                            for (index, candidate) in self.byte_candidates.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_byte, index,
-                                    format!("{:?} · report {:?} · byte {} · совпадений {}",
-                                        candidate.kind, candidate.report_id, candidate.offset, candidate.hits));
+                            for (index, candidate) in self.candidates.iter().enumerate() {
+                                ui.selectable_value(&mut self.selected, index,
+                                    format!("{} · {:04X}:{:04X} · usage {:04X}:{:04X}",
+                                        candidate.product_name, candidate.vendor_id, candidate.product_id,
+                                        candidate.usage_page, candidate.usage));
                             }
                         });
-                    ui.horizontal(|ui| {
-                        ui.label("Название");
-                        ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(210.0));
-                        ui.label("Тип");
-                        egui::ComboBox::from_id_salt("device-kind")
-                            .selected_text(["Мышь", "Гарнитура", "Другое"][self.kind])
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.kind, 0, "Мышь");
-                                ui.selectable_value(&mut self.kind, 1, "Гарнитура");
-                                ui.selectable_value(&mut self.kind, 2, "Другое");
-                            });
-                    });
-                    if primary_action(ui, "Сохранить устройство", true).clicked() {
-                        if let Some((candidate, has_ids)) = self.pending.clone() {
-                            let selected = self.byte_candidates[self.selected_byte.min(self.byte_candidates.len() - 1)].clone();
-                            let name = if self.label.trim().is_empty() {
-                                candidate.product_name.clone()
-                            } else {
-                                self.label.trim().to_owned()
-                            };
-                            let device = SavedDevice {
-                                id: format!("{:04x}{:04x}-{}", candidate.vendor_id, candidate.product_id, self.config.devices.len() + 1),
-                                label: name,
-                                kind: match self.kind {
-                                    0 => DeviceKind::Mouse,
-                                    1 => DeviceKind::Headset,
-                                    _ => DeviceKind::Other,
-                                },
-                                path: candidate.path,
-                                vendor_id: candidate.vendor_id,
-                                product_id: candidate.product_id,
-                                transport: DeviceTransport::Hid,
-                                report_kind: selected.kind,
-                                report_id: selected.report_id,
-                                report_length: selected.report_length,
-                                byte_offset: selected.offset,
-                                input_has_report_ids: has_ids,
-                                battery: None,
-                                connected: false,
-                            };
-                            self.config.devices.push(device.clone());
-                            self.save();
-                            self.start_device_monitor(device);
-                            self.play_sound();
-                            self.byte_candidates.clear();
-                            self.pending = None;
-                            self.status = "Устройство сохранено. Проверяй, что заряд меняется корректно.".into();
-                            self.page = AppPage::Devices;
-                        }
+
+                    ui.add_space(8.0);
+                    if primary_action(ui, "Проверить канал и дескриптор", !self.channel_checking).clicked() {
+                        self.begin_channel_check();
                     }
+                    if let Some(result) = &self.channel_check_result {
+                        ui.group(|ui| {
+                            ui.strong("Результат проверки");
+                            ui.label(result);
+                        });
+                    }
+                    if self.pending_hid.is_some() {
+                        ui.separator();
+                        ui.strong("Найдено стандартное поле Battery Strength");
+                        ui.label("Значение будет декодироваться по HID-дескриптору и его логическому диапазону. Случайные байты не используются.");
+                        ui.horizontal(|ui| {
+                            ui.label("Имя");
+                            ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(220.0));
+                        });
+                        if primary_action(ui, "Добавить устройство с этим источником", true).clicked() {
+                            self.add_checked_hid_device();
+                        }
+                    } else {
+                        ui.label("Процент появится только если HID-дескриптор явно объявляет Usage Page 0x06 / Usage 0x20 и логический диапазон 0–100.");
+                    }
+                } else {
+                    ui.label("Список пуст. Нажми «Найти HID-интерфейсы» после подключения ресивера.");
                 }
+
+                ui.add_space(10.0);
+                ui.label("Проверка канала подтверждает только обмен HID-данными. Она не доказывает, что устройство передаёт заряд.");
+                ui.label("Некоторые 2,4 ГГц-ресиверы используют закрытые протоколы. Для них потребуется отдельный проверенный драйвер.");
             }
             ConnectionMode::BluetoothLe => {
-                ui.heading("Bluetooth LE");
-                ui.label("Поиск устройств Bluetooth Low Energy. Поддерживается стандартная характеристика Battery Service (2A19).");
-                ui.label("Обычный Bluetooth Classic и фирменные GATT-протоколы могут не поддерживаться.");
+                ui.heading("Bluetooth Low Energy");
+                ui.label("Ищем устройства BLE и читаем стандартный Battery Service 0x180F / Battery Level 0x2A19.");
+                ui.label("Bluetooth Classic и закрытые фирменные сервисы здесь не сканируются.");
                 ui.horizontal(|ui| {
                     if primary_action(ui, "Найти Bluetooth LE-устройства", !self.ble_scanning).clicked() {
                         self.scan_bluetooth();
@@ -904,26 +1399,65 @@ impl HubApp {
                 if !self.ble_candidates.is_empty() {
                     egui::ComboBox::from_id_salt("ble-device")
                         .selected_text(self.ble_candidates.get(self.selected_ble)
-                            .map(|device| format!("{} · {}", device.name, device.address))
+                            .map(|device| device.name.clone())
                             .unwrap_or_else(|| "Устройство не выбрано".to_owned()))
-                        .width(ui.available_width().min(450.0))
+                        .width(ui.available_width().min(500.0))
                         .show_ui(ui, |ui| {
                             for (index, device) in self.ble_candidates.iter().enumerate() {
                                 ui.selectable_value(&mut self.selected_ble, index,
                                     format!("{} · {}", device.name, device.address));
                             }
                         });
-                    if primary_action(ui, "Добавить выбранное устройство", true).clicked() {
+                    ui.horizontal(|ui| {
+                        ui.label("Имя");
+                        ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(220.0));
+                    });
+                    if primary_action(ui, "Добавить выбранное BLE-устройство", true).clicked() {
                         self.add_ble_device();
                     }
+                }
+            }
+            ConnectionMode::WindowsBattery => {
+                ui.heading("Батарейные свойства Windows");
+                ui.label("Показывает устройства, для которых Windows уже предоставляет DEVPKEY_Device_BatteryLevel.");
+                ui.horizontal(|ui| {
+                    if primary_action(ui, "Найти батарейные устройства", !self.pnp_scanning).clicked() {
+                        self.scan_windows_batteries();
+                    }
+                    if self.pnp_scanning { ui.spinner(); }
+                    ui.label(format!("Найдено: {}", self.pnp_candidates.len()));
+                });
+                if !self.pnp_candidates.is_empty() {
+                    egui::ComboBox::from_id_salt("pnp-battery-device")
+                        .selected_text(self.pnp_candidates.get(self.selected_pnp)
+                            .map(|device| format!("{} · {}%", device.name, device.percent))
+                            .unwrap_or_else(|| "Устройство не выбрано".to_owned()))
+                        .width(ui.available_width().min(500.0))
+                        .show_ui(ui, |ui| {
+                            for (index, device) in self.pnp_candidates.iter().enumerate() {
+                                ui.selectable_value(&mut self.selected_pnp, index,
+                                    format!("{} · {}%", device.name, device.percent));
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label("Имя");
+                        ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(220.0));
+                    });
+                    if primary_action(ui, "Добавить выбранное устройство", true).clicked() {
+                        self.add_pnp_device();
+                    }
+                } else if !self.pnp_scanning {
+                    ui.label("Устройства появятся здесь, только если драйвер Windows действительно публикует процент заряда.");
                 }
             }
         }
 
         ui.add_space(16.0);
         ui.separator();
-        ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+        ui.label(egui::RichText::new(&self.status)
+            .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
     }
+
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
         section_intro(ui, "Настройки", "Поведение приложения и уведомления.");
@@ -976,8 +1510,27 @@ impl HubApp {
         ui.add_space(10.0);
         ui.group(|ui| {
             ui.heading("Диагностика");
-            ui.label("HID-отчёты открываются только для чтения. Приложение не отправляет HID Output Reports.");
-            ui.label("Пользовательские настройки хранятся локально в профиле Windows.");
+            ui.label("HID-отчёты открываются только для чтения. Процент не вычисляется из произвольных байтов.");
+            ui.label("Журнал хранится локально; Bluetooth-адреса, серийные номера и полные HID-пути в него не записываются.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Открыть журнал").clicked() {
+                    match open_log_file() {
+                        Ok(()) => self.status = "Журнал открыт.".to_owned(),
+                        Err(error) => self.status = format!("Не удалось открыть журнал: {error:#}"),
+                    }
+                }
+                if ui.button("Экспортировать отчёт диагностики…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("hub-your-buttery-diagnostics.txt")
+                        .save_file()
+                    {
+                        match fs::write(&path, diagnostics_report(&self.config)) {
+                            Ok(()) => self.status = format!("Отчёт сохранён: {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                            Err(error) => self.status = format!("Не удалось сохранить отчёт: {error}"),
+                        }
+                    }
+                }
+            });
         });
     }
 }
@@ -988,8 +1541,14 @@ impl eframe::App for HubApp {
 
         while let Ok(update) = self.battery_rx.try_recv() {
             if let Some(device) = self.config.devices.iter_mut().find(|device| device.id == update.id) {
-                device.battery = Some(update.percent);
-                device.connected = true;
+                let changed = device.battery != update.percent || device.connected != update.connected;
+                device.battery = update.percent;
+                device.connected = update.connected;
+                device.battery_source = Some(update.source.clone());
+                if changed {
+                    let level = update.percent.map(|value| format!("{value}%")).unwrap_or_else(|| "no data".to_owned());
+                    log_event("INFO", &format!("Battery state changed for {}: {level}; connected={}", device.label, update.connected));
+                }
             }
         }
 
@@ -1075,13 +1634,29 @@ impl eframe::App for HubApp {
                     self.ble_scanning = false;
                     self.status = format!("Bluetooth LE: {error}");
                 }
-                UiMessage::Scan(result) => self.finish_scan(result),
+                UiMessage::PnpCandidates(Ok(list)) => {
+                    self.pnp_scanning = false;
+                    self.pnp_candidates = list;
+                    self.selected_pnp = 0;
+                    self.status = format!("Найдено Windows BatteryLevel-устройств: {}.", self.pnp_candidates.len());
+                }
+                UiMessage::PnpCandidates(Err(error)) => {
+                    self.pnp_scanning = false;
+                    self.status = format!("Поиск Windows BatteryLevel завершился ошибкой: {error}");
+                }
                 UiMessage::ChannelCheck(result) => {
                     self.channel_checking = false;
                     match result {
-                        Ok(summary) => {
+                        Ok((candidate, report)) => {
+                            let summary = channel_check_summary(&candidate, &report);
                             self.channel_check_result = Some(summary.clone());
-                            self.status = "Проверка канала связи завершена.".into();
+                            if let Some(field) = report.layout.battery_fields.first().cloned() {
+                                self.pending_hid = Some((candidate, field));
+                                self.status = "Проверка завершена: стандартное поле заряда найдено.".to_owned();
+                            } else {
+                                self.pending_hid = None;
+                                self.status = "Канал отвечает, но стандартное поле заряда не найдено.".to_owned();
+                            }
                         }
                         Err(error) => {
                             let message = format!("Проверка канала не выполнена: {error}");
@@ -1112,7 +1687,7 @@ impl eframe::App for HubApp {
                         .small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("v0.4.0").small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.label(egui::RichText::new(format!("v{APP_VERSION}")).small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
             });
         });
@@ -1130,12 +1705,12 @@ impl eframe::App for HubApp {
             ui.separator();
             ui.label(egui::RichText::new("СЕЙЧАС").small().strong().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
             ui.label(format!("Устройств: {}", self.config.devices.len()));
-            ui.label(if self.scanning {
-                "Сканирование заряда…"
-            } else if self.channel_checking {
-                "Проверка канала…"
+            ui.label(if self.channel_checking {
+                "Проверка HID-канала…"
             } else if self.ble_scanning {
                 "Поиск Bluetooth LE…"
+            } else if self.pnp_scanning {
+                "Поиск Windows BatteryLevel…"
             } else {
                 "Ожидание"
             });
@@ -1145,7 +1720,7 @@ impl eframe::App for HubApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("HID · только чтение").small()
+                    ui.label(egui::RichText::new("HID / Bluetooth · чтение").small()
                         .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
             });
@@ -1176,23 +1751,148 @@ impl eframe::App for HubApp {
     }
 }
 
-fn main()->eframe::Result<()>{
-    let path=config_path().expect("Не удалось создать каталог настроек");
-    let config=load_config(&path).unwrap_or_default();
-    if config.autostart{let _=set_autostart(true);}
-    let (tx,rx)=mpsc::channel();
-    let (taskbar_snapshot,taskbar_actions)=taskbar_widget::launch();
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([980.0,740.0])
-        .with_min_inner_size([760.0,600.0]).with_title(APP_NAME),..Default::default()};
-    eframe::run_native(APP_NAME,options,Box::new(move|cc|{
+#[cfg(windows)]
+struct SingleInstanceGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance() -> anyhow::Result<Option<SingleInstanceGuard>> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attributes: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, command: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    let mutex_name: Vec<u16> = "Local\\Takusima.HubYourButtery.SingleInstance".encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return Err(anyhow!("Windows не смог создать mutex единственного экземпляра"));
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let title: Vec<u16> = APP_NAME.encode_utf16().chain(Some(0)).collect();
+            for _ in 0..10 {
+                let window = FindWindowW(std::ptr::null(), title.as_ptr());
+                if !window.is_null() {
+                    let _ = ShowWindow(window, 9);
+                    let _ = SetForegroundWindow(window);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(SingleInstanceGuard(handle)))
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+fn acquire_single_instance() -> anyhow::Result<Option<SingleInstanceGuard>> {
+    Ok(Some(SingleInstanceGuard))
+}
+
+fn main() -> eframe::Result<()> {
+    let _instance_guard = match acquire_single_instance() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            eprintln!("Single-instance check failed: {error:#}");
+            return Err(eframe::Error::AppCreation(Box::new(error)));
+        }
+    };
+
+    log_event("INFO", &format!("Application started: {APP_VERSION}"));
+    let path = config_path().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let config = load_config(&path).unwrap_or_else(|error| {
+        log_event("ERROR", &format!("Configuration load failed: {error:#}"));
+        AppConfig::default()
+    });
+    if config.autostart { let _ = set_autostart(true); }
+    let (tx, rx) = mpsc::channel();
+    let (taskbar_snapshot, taskbar_actions) = taskbar_widget::launch();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 740.0])
+            .with_min_inner_size([760.0, 600.0])
+            .with_title(APP_NAME),
+        ..Default::default()
+    };
+    eframe::run_native(APP_NAME, options, Box::new(move |cc| {
         apply_ui_theme(&cc.egui_ctx);
-        Ok(Box::new(HubApp::new(config,path,rx,tx,taskbar_snapshot,taskbar_actions)))
+        Ok(Box::new(HubApp::new(config, path, rx, tx, taskbar_snapshot, taskbar_actions)))
     }))
 }
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    #[test]fn filters_standard_keyboard_mouse(){assert!(is_standard_pointer_or_keyboard(1,2));assert!(is_standard_pointer_or_keyboard(7,6));assert!(!is_standard_pointer_or_keyboard(0xff00,1));}
+
+    #[test]
+    fn keeps_mouse_hid_collections_visible() {
+        assert!(!is_standard_keyboard(0x01, 0x02));
+        assert!(is_standard_keyboard(0x01, 0x06));
+        assert!(is_standard_keyboard(0x07, 0x06));
+        assert!(!is_standard_keyboard(0xFF00, 0x01));
+    }
+
+    #[test]
+    fn detects_standard_battery_strength_usage_only() {
+        // Usage Page 0x06, Usage 0x20, logical range 0..100, 8-bit variable Input.
+        let descriptor = [
+            0x05, 0x06, 0x09, 0x20, 0x15, 0x00, 0x25, 0x64,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+        ];
+        let layout = parse_report_descriptor(&descriptor);
+        assert_eq!(layout.battery_fields.len(), 1);
+        assert_eq!(layout.battery_fields[0].logical_maximum, 100);
+        assert_eq!(layout.battery_fields[0].report_length, 1);
+    }
+
+    #[test]
+    fn does_not_treat_arbitrary_hid_bytes_as_battery() {
+        // The same numeric field on an unrelated usage page is not a battery field.
+        let descriptor = [
+            0x05, 0x01, 0x09, 0x02, 0x15, 0x00, 0x25, 0x64,
+            0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+        ];
+        assert!(parse_report_descriptor(&descriptor).battery_fields.is_empty());
+    }
+
+    #[test]
+    fn decodes_only_descriptor_defined_battery_payload() {
+        let field = HidBatteryField {
+            kind: ReportKind::Input,
+            report_id: None,
+            report_length: 1,
+            bit_offset: 0,
+            bit_size: 8,
+            logical_minimum: 0,
+            logical_maximum: 100,
+        };
+        assert_eq!(decode_battery_payload(&field, &[73]), Some(73));
+        assert_eq!(decode_battery_payload(&field, &[101]), None);
+        assert_eq!(decode_battery_payload(&field, &[]), None);
+    }
+}
+}
     #[test]fn detects_new_hid_interfaces_by_path(){
         let existing=HashSet::from(["old-path".to_owned()]);
         let candidates=vec![
