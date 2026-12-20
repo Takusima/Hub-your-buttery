@@ -1127,64 +1127,6 @@ impl HubApp {
         app
     }
 
-
-impl HubApp {
-    fn new(
-        config: AppConfig,
-        path: PathBuf,
-        battery_rx: Receiver<BatteryUpdate>,
-        battery_tx: Sender<BatteryUpdate>,
-        taskbar_snapshot: Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
-        taskbar_actions: Receiver<taskbar_widget::TaskbarAction>,
-    ) -> Self {
-        let (ui_tx, ui_rx) = mpsc::channel();
-        let initial = enumerate_hid_candidates().unwrap_or_default();
-        let known_paths = initial.iter().map(|candidate| candidate.path.clone()).collect();
-        let initial_count = initial.len();
-        let mut app = Self {
-            config,
-            path,
-            page: AppPage::Overview,
-            connection_mode: ConnectionMode::Usb,
-            candidates: initial,
-            selected: 0,
-            kind: 0,
-            label: String::new(),
-            channel_checking: false,
-            channel_check_result: None,
-            pending_hid: None,
-            pending_remove: None,
-            ble_candidates: Vec::new(),
-            selected_ble: 0,
-            ble_scanning: false,
-            pnp_candidates: Vec::new(),
-            selected_pnp: 0,
-            pnp_scanning: false,
-            auto_scanning: false,
-            auto_scan_report: None,
-            known_paths,
-            last_auto_scan: Instant::now(),
-            newly_detected: Vec::new(),
-            last_detected_count: initial_count,
-            last_scan_at: None,
-            status: "Готово".to_owned(),
-            battery_rx,
-            battery_tx,
-            ui_rx,
-            ui_tx,
-            monitor_started: HashSet::new(),
-            taskbar_snapshot,
-            taskbar_actions,
-            exiting: false,
-            window_hidden: false,
-        };
-        for device in app.config.devices.clone() {
-            app.start_device_monitor(device);
-        }
-        app
-    }
-
-
     fn start_device_monitor(&mut self, device: SavedDevice) {
         if self.monitor_started.insert(device.id.clone()) {
             let result = match device.transport {
@@ -1205,16 +1147,17 @@ impl HubApp {
         }
     }
 
-
     fn start_auto_battery_scan(&mut self) {
-        if self.auto_scanning { return; }
+        if self.auto_scanning {
+            return;
+        }
         self.auto_scanning = true;
         self.auto_scan_report = None;
         self.status = "Автоматически проверяю все HID-, Bluetooth- и Windows-источники батареи…".to_owned();
-        let tx = self.ui_tx.clone();
+        let sender = self.ui_tx.clone();
         thread::spawn(move || {
             let result = automatic_battery_scan().map_err(|error| format!("{error:#}"));
-            let _ = tx.send(UiMessage::AutoBatteryScan(result));
+            let _ = sender.send(UiMessage::AutoBatteryScan(result));
         });
     }
 
@@ -1223,8 +1166,7 @@ impl HubApp {
         let mut duplicates = 0usize;
 
         for device in report.devices.iter().cloned() {
-            // A profile is eligible only when the discovery pass has a fresh
-            // device-reported percentage. Never persist an empty battery row.
+            // A profile is eligible only when discovery has a live device-reported percentage.
             if device.battery.is_none_or(|value| value > 100) {
                 continue;
             }
@@ -1272,9 +1214,8 @@ impl HubApp {
             log_event("ERROR", &format!("Configuration save failed: {error:#}"));
         }
     }
-
-
 }
+
 fn apply_ui_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals = egui::Visuals::dark();
