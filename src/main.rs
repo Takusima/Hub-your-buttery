@@ -49,7 +49,8 @@ struct SavedDevice {
     battery_field: Option<HidBatteryField>,
     #[serde(skip)] battery: Option<u8>,
     #[serde(skip)] connected: bool,
-    #[serde(skip)] battery_source: Option<String>,
+    #[serde(default)]
+    battery_source: Option<String>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
@@ -288,51 +289,12 @@ fn scan_windows_batteries() -> Result<Vec<PnpCandidate>> {
         .context("Не удалось прочитать Windows PnP BatteryLevel")
 }
 
-fn read_ble_battery_once(candidate: &BleCandidate) -> Result<Option<u8>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .context("Не удалось запустить BLE runtime")?;
-
-    runtime.block_on(async {
-        use btleplug::api::{Central, Manager as _, Peripheral as _};
-        use btleplug::platform::Manager;
-
-        let manager = Manager::new().await.context("Не удалось инициализировать Bluetooth LE")?;
-        let adapters = manager.adapters().await.context("Не удалось найти Bluetooth-адаптер")?;
-
-        for adapter in adapters {
-            let Ok(peripherals) = adapter.peripherals().await else { continue; };
-            let Some(peripheral) = peripherals.into_iter()
-                .find(|device| device.address().to_string().eq_ignore_ascii_case(&candidate.address))
-            else { continue; };
-
-            let was_connected = peripheral.is_connected().await.unwrap_or(false);
-            if !was_connected && peripheral.connect().await.is_err() {
-                continue;
-            }
-
-            let result = if peripheral.discover_services().await.is_ok() {
-                let characteristic = peripheral.characteristics().into_iter()
-                    .find(|characteristic| characteristic.uuid == BATTERY_LEVEL_UUID);
-                if let Some(characteristic) = characteristic {
-                    peripheral.read(&characteristic).await.ok()
-                        .and_then(|bytes| bytes.first().copied())
-                        .filter(|value| *value <= 100)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if !was_connected {
-                let _ = peripheral.disconnect().await;
-            }
-            return Ok(result);
-        }
-        Ok(None)
-    })
+remove unused BLE helperfn is_bluetooth_accessory_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["mouse", "mice", "head", "buds", "ear", "keyboard", "gamepad", "controller",
+     "speaker", "audio", "airpods", "zone", "z51", "dexp", "gs-crush", "dgs-crush"]
+        .iter()
+        .any(|token| name.contains(token))
 }
 
 fn scan_ble_battery_devices() -> Result<Vec<SavedDevice>> {
@@ -361,9 +323,12 @@ fn scan_ble_battery_devices() -> Result<Vec<SavedDevice>> {
                 let address = peripheral.address().to_string();
                 if !seen.insert(address.to_ascii_lowercase()) { continue; }
 
-                let name = peripheral.properties().await.ok().flatten()
-                    .and_then(|properties| properties.local_name)
+                let properties = peripheral.properties().await.ok().flatten();
+                let name = properties.as_ref().and_then(|value| value.local_name.clone())
                     .unwrap_or_else(|| "Bluetooth LE устройство".to_owned());
+                if !is_bluetooth_accessory_name(&name) {
+                    continue;
+                }
                 let candidate = BleCandidate { address, name };
 
                 let was_connected = peripheral.is_connected().await.unwrap_or(false);
@@ -1345,37 +1310,6 @@ impl HubApp {
         });
     }
 
-    fn add_ble_device(&mut self) {
-        let Some(candidate) = self.ble_candidates.get(self.selected_ble).cloned() else {
-            self.status = "Сначала выбери Bluetooth LE-устройство".to_owned();
-            return;
-        };
-        if self.config.devices.iter().any(|device| {
-            device.transport == DeviceTransport::BluetoothLe && device.path.eq_ignore_ascii_case(&candidate.address)
-        }) {
-            self.status = "Это Bluetooth LE-устройство уже добавлено".to_owned();
-            return;
-        }
-        let id = format!("ble-{}", candidate.address.replace(':', ""));
-        let device = SavedDevice {
-            id,
-            label: if self.label.trim().is_empty() { candidate.name } else { self.label.trim().to_owned() },
-            kind: self.selected_kind(),
-            path: candidate.address,
-            vendor_id: 0,
-            product_id: 0,
-            transport: DeviceTransport::BluetoothLe,
-            battery_field: None,
-            battery: None,
-            connected: false,
-            battery_source: None,
-        };
-        self.config.devices.push(device.clone());
-        self.save();
-        self.start_device_monitor(device);
-        self.play_sound();
-        self.status = "Устройство добавлено. Жду стандартный Battery Service 0x180F / 0x2A19.".to_owned();
-    }
 
     fn scan_windows_batteries(&mut self) {
         if self.pnp_scanning { return; }
@@ -1630,10 +1564,9 @@ impl HubApp {
                     ui.label("Сначала проверим связь с приёмником, затем попробуем найти поле заряда.");
                     ui.label("Поддержка зависит от протокола конкретной модели.");
                 });
-                if primary_action(ui, "Добавить устройство", true).clicked() {
+                if primary_action(ui, "Найти устройства с зарядом", true).clicked() {
                     self.page = AppPage::Connect;
-                    self.connection_mode = ConnectionMode::Usb;
-                    self.refresh_devices();
+                    self.start_auto_battery_scan();
                 }
             });
         });
@@ -1669,10 +1602,10 @@ impl HubApp {
         if self.config.devices.is_empty() {
             ui.group(|ui| {
                 ui.strong("Список пока пуст");
-                ui.label("Добавь мышь или гарнитуру через USB-приёмник либо Bluetooth LE.");
-                if primary_action(ui, "Перейти к подключению", true).clicked() {
+                ui.label("Ни одно устройство с подтверждённым зарядом ещё не добавлено.");
+                if primary_action(ui, "Найти устройства с зарядом", true).clicked() {
                     self.page = AppPage::Connect;
-                    self.refresh_devices();
+                    self.start_auto_battery_scan();
                 }
             });
         } else {
@@ -1763,6 +1696,7 @@ impl HubApp {
                     ui.strong("Поиск устройств с реальным зарядом");
                     ui.label("Проверяются HID Battery Strength, Bluetooth Battery Level и Windows BatteryLevel.");
                     ui.label("В список попадут только устройства, от которых удалось получить процент 0–100.");
+                    ui.label("Для HID-устройств без входящих отчётов попробуй пошевелить мышью во время поиска.");
                 });
                 if primary_action(ui, "Начать автоматический поиск", !self.auto_scanning).clicked() {
                     self.start_auto_battery_scan();
@@ -2071,15 +2005,6 @@ impl eframe::App for HubApp {
             }
         }
 
-        if self.last_auto_scan.elapsed() >= Duration::from_secs(5) {
-            self.last_auto_scan = Instant::now();
-            let sender = self.ui_tx.clone();
-            thread::spawn(move || {
-                let result = enumerate_hid_candidates().map_err(|error| format!("{error:#}"));
-                let _ = sender.send(UiMessage::AutoDetected(result));
-            });
-        }
-
         egui::Panel::top("app-header").show(ui_root, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("HB").size(20.0).strong()
@@ -2108,12 +2033,8 @@ impl eframe::App for HubApp {
             ui.separator();
             ui.label(egui::RichText::new("СЕЙЧАС").small().strong().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
             ui.label(format!("Устройств: {}", self.config.devices.len()));
-            ui.label(if self.channel_checking {
-                "Проверка HID-канала…"
-            } else if self.ble_scanning {
-                "Поиск Bluetooth LE…"
-            } else if self.pnp_scanning {
-                "Поиск Windows BatteryLevel…"
+            ui.label(if self.auto_scanning {
+                "Автоматический поиск батареи…"
             } else {
                 "Ожидание"
             });
