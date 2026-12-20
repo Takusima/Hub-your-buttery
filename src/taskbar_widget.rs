@@ -138,6 +138,7 @@ fn taskbar_thread() {
 }
 
 unsafe fn position_widget(hwnd: Hwnd, taskbar: Hwnd) {
+    unsafe {
     let entries = SNAPSHOT.get().and_then(|s| s.lock().ok().map(|g| g.clone())).unwrap_or_default();
     if entries.is_empty() {
         let _ = ShowWindow(hwnd, 0);
@@ -159,9 +160,12 @@ unsafe fn position_widget(hwnd: Hwnd, taskbar: Hwnd) {
     let y = ((bar.bottom - bar.top) - height) / 2;
     let _ = SetWindowPos(hwnd, ptr::null_mut(), x, y, width, height, 0x0010 | 0x0040 | 0x0004);
     let _ = ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    unsafe {
     match msg {
         0x0014 => 1, // WM_ERASEBKGND: leave the layered color-key background transparent
         0x000F => {
@@ -195,9 +199,12 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+
+    }
 }
 
 unsafe fn paint_entries(hdc: Hdc) {
+    unsafe {
     let entries = SNAPSHOT.get().and_then(|s| s.lock().ok().map(|g| g.clone())).unwrap_or_default();
     let icon_face = wide("Segoe MDL2 Assets");
     let text_face = wide("Segoe UI");
@@ -228,9 +235,12 @@ unsafe fn paint_entries(hdc: Hdc) {
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(icon_font);
     let _ = DeleteObject(text_font);
+
+    }
 }
 
 unsafe fn show_context_menu(hwnd: Hwnd) {
+    unsafe {
     let menu: Hmenu = CreatePopupMenu();
     if menu.is_null() { return; }
     let settings = wide("Настройки");
@@ -248,6 +258,8 @@ unsafe fn show_context_menu(hwnd: Hwnd) {
         1 => send_action(TaskbarAction::OpenSettings),
         2 => send_action(TaskbarAction::Exit),
         _ => {}
+    }
+
     }
 }
 
