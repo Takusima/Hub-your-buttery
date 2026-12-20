@@ -422,7 +422,7 @@ impl eframe::App for HubApp{
         style.visuals.widgets.active.bg_fill=egui::Color32::from_rgb(111,73,157);
         style.visuals.selection.bg_fill=egui::Color32::from_rgb(112,72,165);
         style.visuals.override_text_color=Some(egui::Color32::from_rgb(237,230,248));
-        ctx.set_style(style);
+        ctx.set_style_of(egui::Theme::Dark, style);
         while let Ok(update)=self.battery_rx.try_recv(){if let Some(d)=self.config.devices.iter_mut().find(|d|d.id==update.id){d.battery=Some(update.percent);d.connected=true;}}
         while let Ok(action)=self.taskbar_actions.try_recv(){
             match action {
