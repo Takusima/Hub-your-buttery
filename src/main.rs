@@ -545,7 +545,7 @@ fn log_event(level: &str, message: &str) {
     }
 }
 
-fn diagnostics_report(config: &AppConfig) -> String {
+fn diagnostics_report(config: &AppConfig, auto_scan: Option<&AutoBatteryScanReport>) -> String {
     let mut report = format!(
         "Hub-your-buttery {APP_VERSION}\nWindows device battery diagnostics\nGenerated at Unix time: {}\n\n",
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
@@ -572,7 +572,18 @@ fn diagnostics_report(config: &AppConfig) -> String {
         let _ = writeln!(report, "Source: {}", device.battery_source.as_deref().unwrap_or("not available"));
         report.push('\n');
     }
-    report.push_str("Privacy: instance paths, Bluetooth addresses, serial numbers and raw HID paths are omitted.\n");
+    if let Some(scan) = auto_scan {
+        let _ = writeln!(report, "\nLast automatic scan:");
+        let _ = writeln!(report, "HID interfaces checked: {}", scan.checked_hid_interfaces);
+        let _ = writeln!(report, "Battery-backed devices found: {}", scan.devices.len());
+        for item in &scan.unsupported {
+            let _ = writeln!(report, "Unsupported device: {item}");
+        }
+        for item in &scan.errors {
+            let _ = writeln!(report, "Scan warning: {item}");
+        }
+    }
+    report.push_str("Privacy: instance paths, Bluetooth addresses, serial numbers and raw HID paths are omitted. HID sample bytes are included only for DEXP GS Crush diagnostic records.\n");
     report
 }
 #[cfg(windows)]
@@ -1603,7 +1614,7 @@ impl HubApp {
                         .set_file_name("hub-your-buttery-diagnostics.txt")
                         .save_file()
                     {
-                        match fs::write(&path, diagnostics_report(&self.config)) {
+                        match fs::write(&path, diagnostics_report(&self.config, self.auto_scan_report.as_ref())) {
                             Ok(()) => self.status = format!("Отчёт сохранён: {}", path.file_name().unwrap_or_default().to_string_lossy()),
                             Err(error) => self.status = format!("Не удалось сохранить отчёт: {error}"),
                         }
