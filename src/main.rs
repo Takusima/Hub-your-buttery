@@ -126,6 +126,7 @@ struct BatteryUpdate {
 
 enum UserEvent {
     Menu(MenuEvent),
+    AddDeviceFinished(Result<Option<SavedDevice>>),
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -879,6 +880,7 @@ fn run() -> Result<()> {
 
     let mut battery_state = HashMap::<String, u8>::new();
     let mut icons = Vec::<(String, TrayIcon)>::new();
+    let mut adding_device = false;
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
@@ -888,35 +890,65 @@ fn run() -> Result<()> {
                 icons = build_tray_icons(&config.devices, &battery_state, &menu);
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
-                if event.id() == add_item.id() {
-                    match add_device_flow(&config) {
-                        Ok(Some(device)) => {
-                            config.devices.push(device.clone());
-                            if let Err(error) = save_config(&path, &config) {
-                                config.devices.pop();
-                                message_box_ok(
-                                    APP_NAME,
-                                    &format!("Не удалось сохранить устройство: {error:#}"),
-                                    MessageBoxIcon::Error,
-                                );
-                            } else if let Err(error) = start_monitor(device, battery_tx.clone()) {
-                                message_box_ok(
-                                    APP_NAME,
-                                    &format!("Устройство сохранено, но монитор не запустился: {error:#}"),
-                                    MessageBoxIcon::Error,
-                                );
-                            }
-                            icons = build_tray_icons(&config.devices, &battery_state, &menu);
-                        }
-                        Ok(None) => {}
-                        Err(error) => message_box_ok(
+                if event.id() == add_item.id() && !adding_device {
+                    adding_device = true;
+                    let config_snapshot = config.clone();
+                    let proxy = proxy.clone();
+
+                    let worker = thread::Builder::new()
+                        .name("add-device".to_owned())
+                        .spawn(move || {
+                            let result = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| add_device_flow(&config_snapshot)),
+                            )
+                            .unwrap_or_else(|_| {
+                                Err(anyhow!(
+                                    "Окно добавления устройства завершилось с внутренней ошибкой."
+                                ))
+                            });
+                            let _ = proxy.send_event(UserEvent::AddDeviceFinished(result));
+                        });
+
+                    if let Err(error) = worker {
+                        adding_device = false;
+                        message_box_ok(
                             APP_NAME,
-                            &format!("Не удалось добавить устройство:\n{error:#}"),
+                            &format!("Не удалось запустить добавление устройства: {error}"),
                             MessageBoxIcon::Error,
-                        ),
+                        );
                     }
                 } else if event.id() == quit_item.id() {
                     *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::AddDeviceFinished(result)) => {
+                adding_device = false;
+
+                match result {
+                    Ok(Some(device)) => {
+                        config.devices.push(device.clone());
+                        if let Err(error) = save_config(&path, &config) {
+                            config.devices.pop();
+                            message_box_ok(
+                                APP_NAME,
+                                &format!("Не удалось сохранить устройство: {error:#}"),
+                                MessageBoxIcon::Error,
+                            );
+                        } else if let Err(error) = start_monitor(device, battery_tx.clone()) {
+                            message_box_ok(
+                                APP_NAME,
+                                &format!("Устройство сохранено, но монитор не запустился: {error:#}"),
+                                MessageBoxIcon::Error,
+                            );
+                        }
+                        icons = build_tray_icons(&config.devices, &battery_state, &menu);
+                    }
+                    Ok(None) => {}
+                    Err(error) => message_box_ok(
+                        APP_NAME,
+                        &format!("Не удалось добавить устройство:\n{error:#}"),
+                        MessageBoxIcon::Error,
+                    ),
                 }
             }
             Event::MainEventsCleared => {
