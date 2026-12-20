@@ -66,8 +66,14 @@ enum DeviceTransport {
 }
 #[derive(Debug, Clone)]
 struct HidCandidate {
-    path: String, product_name: String, manufacturer: String,
-    vendor_id: u16, product_id: u16, usage_page: u16, usage: u16,
+    path: String,
+    product_name: String,
+    manufacturer: String,
+    vendor_id: u16,
+    product_id: u16,
+    interface_number: i32,
+    usage_page: u16,
+    usage: u16,
 }
 #[derive(Debug, Clone)]
 struct ReportDefinition { report_id: Option<u8>, payload_length: usize }
@@ -116,6 +122,7 @@ enum UiMessage {
     BleCandidates(Result<Vec<BleCandidate>, String>),
     PnpCandidates(Result<Vec<PnpCandidate>, String>),
     ChannelCheck(Result<(HidCandidate, ChannelCheckReport), String>),
+    AutoBatteryScan(Result<AutoBatteryScanReport, String>),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppPage { Overview, Devices, Connect, Settings }
@@ -124,12 +131,22 @@ enum AppPage { Overview, Devices, Connect, Settings }
 enum ConnectionMode { Usb, BluetoothLe, WindowsBattery }
 
 #[derive(Debug, Default)]
+struct AutoBatteryScanReport {
+    checked_hid_interfaces: usize,
+    devices: Vec<SavedDevice>,
+    unsupported: Vec<String>,
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Default)]
 struct ChannelCheckReport {
     input_report_count: usize,
     feature_report_count: usize,
     input_frames: usize,
     feature_reads: usize,
     layout: ReportLayout,
+    battery_percent: Option<u8>,
+    battery_field: Option<HidBatteryField>,
 }
 
 const BATTERY_LEVEL_UUID: uuid::Uuid = uuid::Uuid::from_u128(0x0000_2A19_0000_1000_8000_0080_5F9B_34FB);
@@ -404,6 +421,7 @@ fn enumerate_hid_candidates() -> Result<Vec<HidCandidate>> {
             manufacturer: info.manufacturer_string().unwrap_or("").to_owned(),
             vendor_id: info.vendor_id(),
             product_id: info.product_id(),
+            interface_number: info.interface_number(),
             usage_page: info.usage_page(),
             usage: info.usage(),
         });
@@ -825,7 +843,7 @@ struct HubApp {
     label: String,
     channel_checking: bool,
     channel_check_result: Option<String>,
-    pending_hid: Option<(HidCandidate, HidBatteryField)>,
+    pending_hid: Option<(HidCandidate, HidBatteryField, u8)>,
     pending_remove: Option<String>,
     ble_candidates: Vec<BleCandidate>,
     selected_ble: usize,
@@ -833,6 +851,8 @@ struct HubApp {
     pnp_candidates: Vec<PnpCandidate>,
     selected_pnp: usize,
     pnp_scanning: bool,
+    auto_scanning: bool,
+    auto_scan_report: Option<AutoBatteryScanReport>,
     known_paths: HashSet<String>,
     last_auto_scan: Instant,
     newly_detected: Vec<HidCandidate>,
@@ -882,6 +902,8 @@ impl HubApp {
             pnp_candidates: Vec::new(),
             selected_pnp: 0,
             pnp_scanning: false,
+            auto_scanning: false,
+            auto_scan_report: None,
             known_paths,
             last_auto_scan: Instant::now(),
             newly_detected: Vec::new(),
