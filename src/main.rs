@@ -116,22 +116,6 @@ enum UiMessage {
     PnpCandidates(Result<Vec<PnpCandidate>, String>),
     ChannelCheck(Result<(HidCandidate, ChannelCheckReport), String>),
 }
-#[derive(Debug, Clone)]
-struct BleCandidate { address: String, name: String }
-#[derive(Debug)]
-enum UiMessage {
-    Candidates(Result<Vec<HidCandidate>, String>),
-    AutoDetected(Result<Vec<HidCandidate>, String>),
-    BleCandidates(Result<Vec<BleCandidate>, String>),
-    Scan(ScanResult),
-    ChannelCheck(Result<String, String>),
-}
-#[derive(Debug)]
-struct ScanResult {
-    selected: HidCandidate, current_percent: u8, layout: ReportLayout,
-    frames: Vec<CapturedReport>, error: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppPage { Overview, Devices, Connect, Settings }
 
@@ -1755,6 +1739,12 @@ impl eframe::App for HubApp {
 struct SingleInstanceGuard(*mut std::ffi::c_void);
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         unsafe { let _ = CloseHandle(self.0); }
@@ -1768,7 +1758,6 @@ fn acquire_single_instance() -> anyhow::Result<Option<SingleInstanceGuard>> {
     unsafe extern "system" {
         fn CreateMutexW(attributes: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
     #[link(name = "user32")]
     unsafe extern "system" {
