@@ -412,7 +412,7 @@ impl HubApp{
 impl eframe::App for HubApp{
     fn ui(&mut self, ui_root: &mut egui::Ui, _frame:&mut eframe::Frame){
         let ctx = ui_root.ctx().clone();
-        let mut style=(*ctx.style()).clone();
+        let mut style=(*ctx.style_of(egui::Theme::Dark)).clone();
         style.visuals=egui::Visuals::dark();
         style.visuals.window_fill=egui::Color32::from_rgb(19,17,28);
         style.visuals.panel_fill=egui::Color32::from_rgb(20,18,30);
