@@ -289,7 +289,7 @@ fn scan_windows_batteries() -> Result<Vec<PnpCandidate>> {
         .context("Не удалось прочитать Windows PnP BatteryLevel")
 }
 
-remove unused BLE helperfn is_bluetooth_accessory_name(name: &str) -> bool {
+fn is_bluetooth_accessory_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["mouse", "mice", "head", "buds", "ear", "keyboard", "gamepad", "controller",
      "speaker", "audio", "airpods", "zone", "z51", "dexp", "gs-crush", "dgs-crush"]
