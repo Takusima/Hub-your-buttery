@@ -335,6 +335,72 @@ fn read_ble_battery_once(candidate: &BleCandidate) -> Result<Option<u8>> {
     })
 }
 
+fn scan_ble_battery_devices() -> Result<Vec<SavedDevice>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .context("Не удалось запустить BLE runtime")?;
+
+    runtime.block_on(async {
+        use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
+        use btleplug::platform::Manager;
+
+        let manager = Manager::new().await.context("Не удалось инициализировать Bluetooth LE")?;
+        let adapters = manager.adapters().await.context("Не удалось найти Bluetooth-адаптер")?;
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
+
+        for adapter in adapters {
+            adapter.start_scan(ScanFilter::default()).await
+                .context("Не удалось начать Bluetooth LE-сканирование")?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let peripherals = adapter.peripherals().await
+                .context("Не удалось получить Bluetooth LE-устройства")?;
+            for peripheral in peripherals {
+                let address = peripheral.address().to_string();
+                if !seen.insert(address.to_ascii_lowercase()) { continue; }
+
+                let name = peripheral.properties().await.ok().flatten()
+                    .and_then(|properties| properties.local_name)
+                    .unwrap_or_else(|| "Bluetooth LE устройство".to_owned());
+                let candidate = BleCandidate { address, name };
+
+                let was_connected = peripheral.is_connected().await.unwrap_or(false);
+                if !was_connected && peripheral.connect().await.is_err() {
+                    continue;
+                }
+
+                let percent = if peripheral.discover_services().await.is_ok() {
+                    let characteristic = peripheral.characteristics().into_iter()
+                        .find(|characteristic| characteristic.uuid == BATTERY_LEVEL_UUID);
+                    if let Some(characteristic) = characteristic {
+                        peripheral.read(&characteristic).await.ok()
+                            .and_then(|bytes| bytes.first().copied())
+                            .filter(|value| *value <= 100)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if !was_connected {
+                    let _ = peripheral.disconnect().await;
+                }
+
+                if let Some(percent) = percent {
+                    found.push(make_ble_saved_device(candidate, percent));
+                }
+            }
+
+            let _ = adapter.stop_scan().await;
+        }
+
+        Ok(found)
+    })
+}
+
 fn guess_device_kind(name: &str) -> DeviceKind {
     let value = name.to_ascii_lowercase();
     if value.contains("mouse") || value.contains("mice") || value.contains("crush") {
@@ -475,20 +541,8 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
 
     // BLE devices are only accepted when a one-shot read of the standard
     // Battery Level characteristic produced a valid percentage.
-    match scan_ble_candidates() {
-        Ok(devices) => {
-            for candidate in devices {
-                match read_ble_battery_once(&candidate) {
-                    Ok(Some(percent)) => {
-                        report.devices.push(make_ble_saved_device(candidate, percent));
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        log_event("WARN", &format!("BLE battery probe failed: {error:#}"));
-                    }
-                }
-            }
-        }
+    match scan_ble_battery_devices() {
+        Ok(devices) => report.devices.extend(devices),
         Err(error) => report.errors.push(format!("Bluetooth LE: {error:#}")),
     }
 
