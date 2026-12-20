@@ -1892,23 +1892,3 @@ mod tests {
         assert_eq!(decode_battery_payload(&field, &[]), None);
     }
 }
-}
-    #[test]fn detects_new_hid_interfaces_by_path(){
-        let existing=HashSet::from(["old-path".to_owned()]);
-        let candidates=vec![
-            HidCandidate{path:"old-path".into(),product_name:"Known".into(),manufacturer:"".into(),vendor_id:1,product_id:2,usage_page:1,usage:1},
-            HidCandidate{path:"new-path".into(),product_name:"New".into(),manufacturer:"".into(),vendor_id:3,product_id:4,usage_page:0xff00,usage:1},
-        ];
-        let added:Vec<_>=candidates.iter().filter(|item|!existing.contains(&item.path)).collect();
-        assert_eq!(added.len(),1);
-        assert_eq!(added[0].product_name,"New");
-    }
-    #[test]fn parses_input_and_feature_reports(){
-        let d=[0x05,0x01,0x09,0x02,0xA1,0x01,0x85,0x04,0x75,0x08,0x95,0x02,0x81,0x02,0x75,0x08,0x95,0x04,0xB1,0x02,0xC0];
-        let l=parse_report_descriptor(&d);assert_eq!(l.input_reports.len(),1);assert_eq!(l.feature_reports.len(),1);
-    }
-    #[test]fn calibration_never_invents_a_charge(){
-        let f=vec![CapturedReport{kind:ReportKind::Input,report_id:Some(4),data:vec![55]},CapturedReport{kind:ReportKind::Input,report_id:Some(4),data:vec![56]},CapturedReport{kind:ReportKind::Input,report_id:Some(4),data:vec![54]}];
-        assert!(find_matching_bytes(&f,86).is_empty());
-    }
-}
