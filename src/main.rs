@@ -259,7 +259,7 @@ impl eframe::App for HubApp{
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("DEVICE MANAGER").small().color(egui::Color32::from_rgb(170,140,220)));});
             });
         });
-        egui::Panel::left("sidebar").resizable(false).default_width(190.0).show(ui_root,|ui|{
+        egui::Panel::left("sidebar").resizable(false).default_size(190.0).show(ui_root,|ui|{
             ui.add_space(12.0);ui.label(egui::RichText::new("УПРАВЛЕНИЕ").small().strong().color(egui::Color32::GRAY));ui.separator();
             ui.label("▣  Устройства");ui.add_space(18.0);
             let mut autostart=self.config.autostart;
