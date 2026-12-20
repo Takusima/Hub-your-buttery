@@ -253,13 +253,13 @@ impl eframe::App for HubApp{
             UiMessage::Candidates(Err(e))=>self.status=format!("Ошибка поиска: {e}"),
             UiMessage::Scan(result)=>self.finish_scan(result),
         }}
-        egui::TopBottom::top("header").show(ui_root,|ui|{
+        egui::Panel::top("header").show(ui_root,|ui|{
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new("HUB YOUR BUTTERY").size(23.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("DEVICE MANAGER").small().color(egui::Color32::from_rgb(170,140,220)));});
             });
         });
-        egui::SidePanel::left("sidebar").resizable(false).default_width(190.0).show(ui_root,|ui|{
+        egui::Panel::left("sidebar").resizable(false).default_width(190.0).show(ui_root,|ui|{
             ui.add_space(12.0);ui.label(egui::RichText::new("УПРАВЛЕНИЕ").small().strong().color(egui::Color32::GRAY));ui.separator();
             ui.label("▣  Устройства");ui.add_space(18.0);
             let mut autostart=self.config.autostart;
