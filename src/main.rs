@@ -137,6 +137,8 @@ struct HidProbeResult {
     feature_report_count: usize,
     input_frames: usize,
     feature_reads: usize,
+    input_samples: Vec<String>,
+    feature_samples: Vec<String>,
     battery_percent: Option<u8>,
     battery_field: Option<HidBatteryField>,
 }
@@ -447,6 +449,14 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                         probe.input_frames,
                         probe.feature_report_count,
                         probe.feature_reads,
+                    ));
+                    log_event("INFO", &format!(
+                        "DEXP GS Crush {:04X}:{:04X} interface {} HID sample; input={:?}; feature={:?}",
+                        candidate.vendor_id,
+                        candidate.product_id,
+                        candidate.interface_number,
+                        probe.input_samples,
+                        probe.feature_samples,
                     ));
                 }
             }
@@ -877,6 +887,10 @@ fn decode_battery_report_fields(
             .map(|percent| (field.clone(), percent)))
 }
 
+fn format_hid_sample(bytes: &[u8]) -> String {
+    bytes.iter().take(24).map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ")
+}
+
 fn probe_hid_candidate(
     candidate: &HidCandidate,
     timeout: Duration,
@@ -902,6 +916,9 @@ fn probe_hid_candidate(
             match device.read_timeout(&mut buffer, 100) {
                 Ok(length) if length > 0 => {
                     result.input_frames += 1;
+                    if is_dexp_gs_crush(candidate) && result.input_samples.len() < 6 {
+                        result.input_samples.push(format_hid_sample(&buffer[..length]));
+                    }
                     if result.battery_percent.is_none() {
                         if let Some((field, percent)) = decode_battery_report_fields(
                             &layout,
@@ -928,6 +945,9 @@ fn probe_hid_candidate(
                 if let Ok(length) = device.get_feature_report(&mut feature) {
                     if length > 0 {
                         result.feature_reads += 1;
+                        if is_dexp_gs_crush(candidate) && result.feature_samples.len() < 6 {
+                            result.feature_samples.push(format_hid_sample(&feature[..length]));
+                        }
                         if result.battery_percent.is_none() {
                             if let Some((field, percent)) = decode_battery_report_fields(
                                 &layout,
