@@ -409,6 +409,9 @@ struct HubApp{
     channel_checking:bool,channel_check_result:Option<String>,pending_remove:Option<String>,
     ble_candidates:Vec<BleCandidate>,selected_ble:usize,ble_scanning:bool,
     known_paths:HashSet<String>,last_auto_scan:Instant,
+    newly_detected:Vec<HidCandidate>,
+    last_detected_count:usize,
+    last_scan_at:Option<Instant>,
     known_percent:String,byte_candidates:Vec<ByteCandidate>,selected_byte:usize,
     pending:Option<(HidCandidate,bool)>,status:String,scanning:bool,
     battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
@@ -424,10 +427,12 @@ impl HubApp{
         let (ui_tx,ui_rx)=mpsc::channel();
         let initial=enumerate_hid_candidates().unwrap_or_default();
         let known_paths=initial.iter().map(|candidate|candidate.path.clone()).collect();
+        let initial_count=initial.len();
         let mut app=Self{config,path,page:AppPage::Overview,connection_mode:ConnectionMode::Usb,
             candidates:initial,selected:0,kind:0,label:String::new(),
             channel_checking:false,channel_check_result:None,pending_remove:None,
             ble_candidates:Vec::new(),selected_ble:0,ble_scanning:false,known_paths,last_auto_scan:Instant::now(),
+            newly_detected:Vec::new(),last_detected_count:initial_count,last_scan_at:None,
             known_percent:"80".into(),byte_candidates:Vec::new(),selected_byte:0,pending:None,status:"Готово".into(),scanning:false,
             battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new(),taskbar_snapshot,taskbar_actions,exiting:false,window_hidden:false};
         for device in app.config.devices.clone(){app.start_device_monitor(device);}app
@@ -723,6 +728,47 @@ impl HubApp {
                     if self.channel_checking { ui.spinner(); }
                 });
 
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("РЕЗУЛЬТАТ ПОИСКА").small().strong()
+                                .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                            ui.heading(format!("{} интерфейсов", self.last_detected_count));
+                            ui.label(format!("В списке профилей: {}", self.config.devices.len()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.vertical(|ui| {
+                                ui.label("Новые интерфейсы");
+                                ui.heading(self.newly_detected.len().to_string());
+                                ui.label("с последнего поиска");
+                            });
+                        });
+                    });
+                    if let Some(last_scan) = self.last_scan_at {
+                        ui.label(format!("Последнее обновление: {} сек. назад", last_scan.elapsed().as_secs()));
+                    } else {
+                        ui.label("Ожидание первого обновления списка.");
+                    }
+                    if !self.newly_detected.is_empty() {
+                        ui.separator();
+                        ui.strong("Что добавилось");
+                        for candidate in self.newly_detected.iter().take(6) {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("НОВОЕ").small().strong()
+                                    .color(ui.visuals().selection.stroke.color));
+                                ui.label(&candidate.product_name);
+                                ui.label(format!("{:04X}:{:04X}", candidate.vendor_id, candidate.product_id));
+                                ui.label(format!("Usage {:04X}:{:04X}", candidate.usage_page, candidate.usage));
+                            });
+                        }
+                        if self.newly_detected.len() > 6 {
+                            ui.label(format!("И ещё {} интерфейсов…", self.newly_detected.len() - 6));
+                        }
+                    } else if self.last_scan_at.is_some() {
+                        ui.label("Новых интерфейсов с прошлого поиска нет.");
+                    }
+                });
+
                 let selected_name = self.candidates.get(self.selected)
                     .map(|candidate| format!("{} · {:04X}:{:04X}", candidate.product_name, candidate.vendor_id, candidate.product_id))
                     .unwrap_or_else(|| "Интерфейс не выбран".to_owned());
@@ -752,7 +798,10 @@ impl HubApp {
                     }
                 });
                 if let Some(result) = &self.channel_check_result {
-                    ui.group(|ui| { ui.label(result); });
+                    ui.group(|ui| {
+                        ui.strong("Результат проверки");
+                        ui.label(result);
+                    });
                 }
 
                 ui.add_space(10.0);
@@ -971,21 +1020,49 @@ impl eframe::App for HubApp {
         while let Ok(message) = self.ui_rx.try_recv() {
             match message {
                 UiMessage::Candidates(Ok(list)) => {
+                    let previous: HashSet<String> = self.candidates.iter()
+                        .map(|candidate| candidate.path.clone()).collect();
+                    self.newly_detected = list.iter()
+                        .filter(|candidate| !previous.contains(&candidate.path))
+                        .cloned().collect();
                     self.candidates = list;
                     self.selected = 0;
-                    self.status = format!("Найдено HID-интерфейсов: {}.", self.candidates.len());
+                    self.last_detected_count = self.candidates.len();
+                    self.last_scan_at = Some(Instant::now());
+                    self.status = format!(
+                        "Найдено HID-интерфейсов: {} · новых: {}.",
+                        self.candidates.len(), self.newly_detected.len()
+                    );
+                    if !self.newly_detected.is_empty() { self.play_sound(); }
                 }
                 UiMessage::Candidates(Err(error)) => self.status = format!("Ошибка поиска HID: {error}"),
                 UiMessage::AutoDetected(Ok(list)) => {
-                    let current: HashSet<String> = list.iter().map(|candidate| candidate.path.clone()).collect();
-                    let new_count = list.iter().filter(|candidate| !self.known_paths.contains(&candidate.path)).count();
-                    if new_count > 0 {
+                    let current: HashSet<String> = list.iter()
+                        .map(|candidate| candidate.path.clone()).collect();
+                    let added: Vec<HidCandidate> = list.iter()
+                        .filter(|candidate| !self.known_paths.contains(&candidate.path))
+                        .cloned().collect();
+                    let removed = self.known_paths.difference(&current).count();
+                    self.candidates = list;
+                    self.last_detected_count = self.candidates.len();
+                    self.last_scan_at = Some(Instant::now());
+                    if !added.is_empty() {
                         self.play_sound();
-                        self.status = format!("Обнаружены новые HID-интерфейсы: {new_count}.");
-                        self.candidates = list.clone();
+                        self.newly_detected = added;
+                        self.status = format!(
+                            "Новые HID-интерфейсы: {} · всего найдено: {}.",
+                            self.newly_detected.len(), self.last_detected_count
+                        );
                         self.selected = 0;
+                    } else if removed > 0 {
+                        self.newly_detected.clear();
+                        self.status = format!(
+                            "Список HID обновлён: найдено {} · исчезло {}.",
+                            self.last_detected_count, removed
+                        );
                     }
                     self.known_paths = current;
+                    if self.selected >= self.candidates.len() { self.selected = 0; }
                 }
                 UiMessage::AutoDetected(Err(_)) => {}
                 UiMessage::BleCandidates(Ok(list)) => {
@@ -1116,6 +1193,16 @@ fn main()->eframe::Result<()>{
 mod tests{
     use super::*;
     #[test]fn filters_standard_keyboard_mouse(){assert!(is_standard_pointer_or_keyboard(1,2));assert!(is_standard_pointer_or_keyboard(7,6));assert!(!is_standard_pointer_or_keyboard(0xff00,1));}
+    #[test]fn detects_new_hid_interfaces_by_path(){
+        let existing=HashSet::from(["old-path".to_owned()]);
+        let candidates=vec![
+            HidCandidate{path:"old-path".into(),product_name:"Known".into(),manufacturer:"".into(),vendor_id:1,product_id:2,usage_page:1,usage:1},
+            HidCandidate{path:"new-path".into(),product_name:"New".into(),manufacturer:"".into(),vendor_id:3,product_id:4,usage_page:0xff00,usage:1},
+        ];
+        let added:Vec<_>=candidates.iter().filter(|item|!existing.contains(&item.path)).collect();
+        assert_eq!(added.len(),1);
+        assert_eq!(added[0].product_name,"New");
+    }
     #[test]fn parses_input_and_feature_reports(){
         let d=[0x05,0x01,0x09,0x02,0xA1,0x01,0x85,0x04,0x75,0x08,0x95,0x02,0x81,0x02,0x75,0x08,0x95,0x04,0xB1,0x02,0xC0];
         let l=parse_report_descriptor(&d);assert_eq!(l.input_reports.len(),1);assert_eq!(l.feature_reports.len(),1);
