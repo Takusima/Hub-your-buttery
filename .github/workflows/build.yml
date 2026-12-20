@@ -9,21 +9,33 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: windows-latest
+    name: Build Windows executable
+    runs-on: windows-2022
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
           components: rustfmt
-      - name: Format check
+
+      - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Tests
+
+      - name: Compile and run tests
         run: cargo test --release
-      - name: Build Windows executable
+
+      - name: Build executable
         run: cargo build --release
+
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
