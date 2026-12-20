@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tinyfiledialogs::{input_box, message_box_ok, MessageBoxIcon};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -126,7 +126,12 @@ struct BatteryUpdate {
 
 enum UserEvent {
     Menu(MenuEvent),
-    AddDeviceFinished(Result<Option<SavedDevice>>),
+    DeviceListReady(Result<Vec<HidCandidate>>),
+    ScanFinished {
+        selected: HidCandidate,
+        current_percent: u8,
+        result: Result<(ReportLayout, Vec<CapturedReport>)>,
+    },
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -416,15 +421,18 @@ fn find_matching_bytes(frames: &[CapturedReport], current_percent: u8) -> Vec<By
     candidates
 }
 
-fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
-    let devices = enumerate_hid_candidates()?;
+fn prompt_and_start_scan(
+    devices: Vec<HidCandidate>,
+    config: &AppConfig,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Result<bool> {
     if devices.is_empty() {
         message_box_ok(
             APP_NAME,
-            "Не найдено подходящих вспомогательных HID-интерфейсов. Подключи USB-ресивер и попробуй снова.",
+            "Не найдено дополнительных HID-интерфейсов ресивера. Подключи USB-ресивер. Стандартные интерфейсы мыши и клавиатуры не открываются.",
             MessageBoxIcon::Warning,
         );
-        return Ok(None);
+        return Ok(false);
     }
 
     let listing = devices
@@ -451,17 +459,20 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         "1",
     ) {
         Some(value) => value,
-        None => return Ok(None),
+        None => return Ok(false),
     };
 
-    let index: usize = choice.trim().parse().context("Нужно ввести номер устройства")?;
+    let index: usize = choice
+        .trim()
+        .parse()
+        .context("Нужно ввести номер устройства из списка")?;
     let selected = devices
         .get(index.checked_sub(1).ok_or_else(|| anyhow!("Номер начинается с 1"))?)
         .ok_or_else(|| anyhow!("Устройства с таким номером нет"))?;
 
     if config.devices.iter().any(|item| item.path == selected.path) {
         message_box_ok(APP_NAME, "Этот HID-интерфейс уже добавлен.", MessageBoxIcon::Info);
-        return Ok(None);
+        return Ok(false);
     }
 
     let current = match input_box(
@@ -470,7 +481,7 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         "80",
     ) {
         Some(value) => value,
-        None => return Ok(None),
+        None => return Ok(false),
     };
 
     let current_percent: u8 = current
@@ -487,7 +498,31 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         MessageBoxIcon::Info,
     );
 
-    let (layout, frames) = capture_reports(selected)?;
+    let selected = selected.clone();
+    let worker_selected = selected.clone();
+    let worker_proxy = proxy.clone();
+
+    thread::Builder::new()
+        .name("scan-device".to_owned())
+        .spawn(move || {
+            let result = capture_reports(&worker_selected);
+            let _ = worker_proxy.send_event(UserEvent::ScanFinished {
+                selected: worker_selected,
+                current_percent,
+                result,
+            });
+        })
+        .context("Не удалось запустить сканирование устройства")?;
+
+    Ok(true)
+}
+
+fn finish_add_device_flow(
+    selected: HidCandidate,
+    current_percent: u8,
+    layout: ReportLayout,
+    frames: Vec<CapturedReport>,
+) -> Result<Option<SavedDevice>> {
     let candidates = find_matching_bytes(&frames, current_percent);
 
     if candidates.is_empty() {
@@ -529,7 +564,10 @@ fn add_device_flow(config: &AppConfig) -> Result<Option<SavedDevice>> {
         None => return Ok(None),
     };
 
-    let byte_index: usize = selected_byte.trim().parse().context("Нужно ввести номер кандидата")?;
+    let byte_index: usize = selected_byte
+        .trim()
+        .parse()
+        .context("Нужно ввести номер кандидата")?;
     let byte = candidates
         .get(byte_index.checked_sub(1).ok_or_else(|| anyhow!("Номер начинается с 1"))?)
         .ok_or_else(|| anyhow!("Кандидата с таким номером нет"))?;
@@ -893,28 +931,20 @@ fn run() -> Result<()> {
             Event::UserEvent(UserEvent::Menu(event)) => {
                 if event.id() == add_item.id() && !adding_device {
                     adding_device = true;
-                    let config_snapshot = config.clone();
-                    let proxy = proxy.clone();
+                    let worker_proxy = proxy.clone();
 
                     let worker = thread::Builder::new()
-                        .name("add-device".to_owned())
+                        .name("enumerate-hid".to_owned())
                         .spawn(move || {
-                            let result = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| add_device_flow(&config_snapshot)),
-                            )
-                            .unwrap_or_else(|_| {
-                                Err(anyhow!(
-                                    "Окно добавления устройства завершилось с внутренней ошибкой."
-                                ))
-                            });
-                            let _ = proxy.send_event(UserEvent::AddDeviceFinished(result));
+                            let result = enumerate_hid_candidates();
+                            let _ = worker_proxy.send_event(UserEvent::DeviceListReady(result));
                         });
 
                     if let Err(error) = worker {
                         adding_device = false;
                         message_box_ok(
                             APP_NAME,
-                            &format!("Не удалось запустить добавление устройства: {error}"),
+                            &format!("Не удалось запустить поиск устройств: {error}"),
                             MessageBoxIcon::Error,
                         );
                     }
@@ -922,32 +952,69 @@ fn run() -> Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
             }
-            Event::UserEvent(UserEvent::AddDeviceFinished(result)) => {
-                adding_device = false;
-
+            Event::UserEvent(UserEvent::DeviceListReady(result)) => {
                 match result {
-                    Ok(Some(device)) => {
-                        config.devices.push(device.clone());
-                        if let Err(error) = save_config(&path, &config) {
-                            config.devices.pop();
+                    Ok(devices) => match prompt_and_start_scan(devices, &config, &proxy) {
+                        Ok(true) => {}
+                        Ok(false) => adding_device = false,
+                        Err(error) => {
+                            adding_device = false;
                             message_box_ok(
                                 APP_NAME,
-                                &format!("Не удалось сохранить устройство: {error:#}"),
-                                MessageBoxIcon::Error,
-                            );
-                        } else if let Err(error) = start_monitor(device, battery_tx.clone()) {
-                            message_box_ok(
-                                APP_NAME,
-                                &format!("Устройство сохранено, но монитор не запустился: {error:#}"),
+                                &format!("Не удалось добавить устройство:\n{error:#}"),
                                 MessageBoxIcon::Error,
                             );
                         }
-                        icons = build_tray_icons(&config.devices, &battery_state, &menu);
+                    },
+                    Err(error) => {
+                        adding_device = false;
+                        message_box_ok(
+                            APP_NAME,
+                            &format!("Не удалось прочитать список HID-устройств:\n{error:#}"),
+                            MessageBoxIcon::Error,
+                        );
                     }
-                    Ok(None) => {}
+                }
+            }
+            Event::UserEvent(UserEvent::ScanFinished {
+                selected,
+                current_percent,
+                result,
+            }) => {
+                adding_device = false;
+
+                match result {
+                    Ok((layout, frames)) => {
+                        match finish_add_device_flow(selected, current_percent, layout, frames) {
+                            Ok(Some(device)) => {
+                                config.devices.push(device.clone());
+                                if let Err(error) = save_config(&path, &config) {
+                                    config.devices.pop();
+                                    message_box_ok(
+                                        APP_NAME,
+                                        &format!("Не удалось сохранить устройство: {error:#}"),
+                                        MessageBoxIcon::Error,
+                                    );
+                                } else if let Err(error) = start_monitor(device, battery_tx.clone()) {
+                                    message_box_ok(
+                                        APP_NAME,
+                                        &format!("Устройство сохранено, но монитор не запустился: {error:#}"),
+                                        MessageBoxIcon::Error,
+                                    );
+                                }
+                                icons = build_tray_icons(&config.devices, &battery_state, &menu);
+                            }
+                            Ok(None) => {}
+                            Err(error) => message_box_ok(
+                                APP_NAME,
+                                &format!("Не удалось завершить добавление устройства:\n{error:#}"),
+                                MessageBoxIcon::Error,
+                            ),
+                        }
+                    }
                     Err(error) => message_box_ok(
                         APP_NAME,
-                        &format!("Не удалось добавить устройство:\n{error:#}"),
+                        &format!("Не удалось просканировать устройство:\n{error:#}"),
                         MessageBoxIcon::Error,
                     ),
                 }
