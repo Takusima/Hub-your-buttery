@@ -130,7 +130,7 @@ enum AppPage { Overview, Devices, Connect, Settings }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectionMode { Usb, BluetoothLe, WindowsBattery }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct AutoBatteryScanReport {
     checked_hid_interfaces: usize,
     devices: Vec<SavedDevice>,
@@ -1367,6 +1367,64 @@ impl HubApp {
         self.status = format!("Устройство добавлено. Windows сообщает {}%.", candidate.percent);
     }
 
+    fn start_auto_battery_scan(&mut self) {
+        if self.auto_scanning { return; }
+        self.auto_scanning = true;
+        self.auto_scan_report = None;
+        self.status = "Автоматически проверяю все HID-, Bluetooth- и Windows-источники батареи…".to_owned();
+        let tx = self.ui_tx.clone();
+        thread::spawn(move || {
+            let result = automatic_battery_scan().map_err(|error| format!("{error:#}"));
+            let _ = tx.send(UiMessage::AutoBatteryScan(result));
+        });
+    }
+
+    fn finish_auto_battery_scan(&mut self, report: AutoBatteryScanReport) {
+        let mut added = 0usize;
+        let mut duplicates = 0usize;
+
+        for device in report.devices.iter().cloned() {
+            // A profile is eligible only when the discovery pass has a fresh
+            // device-reported percentage. Never persist an empty battery row.
+            if device.battery.is_none_or(|value| value > 100) {
+                continue;
+            }
+
+            let duplicate = self.config.devices.iter().any(|existing| {
+                existing.transport == device.transport
+                    && existing.path.eq_ignore_ascii_case(&device.path)
+            });
+            if duplicate {
+                duplicates += 1;
+                continue;
+            }
+
+            self.config.devices.push(device.clone());
+            self.start_device_monitor(device);
+            added += 1;
+        }
+
+        if added > 0 {
+            self.save();
+            self.play_sound();
+        }
+
+        let unsupported_count = report.unsupported.len();
+        self.status = if added > 0 {
+            format!("Автопоиск завершён: добавлено устройств с реальным зарядом — {added}.")
+        } else {
+            "Автопоиск завершён: подтверждённых источников заряда не найдено. Ничего не добавлено.".to_owned()
+        };
+        if duplicates > 0 {
+            self.status.push_str(&format!(" Уже были в списке: {duplicates}."));
+        }
+        if unsupported_count > 0 {
+            self.status.push_str(&format!(" Не удалось подтвердить заряд для устройств: {unsupported_count}."));
+        }
+
+        self.auto_scan_report = Some(report);
+    }
+
     fn save(&mut self) {
         if let Err(error) = save_config(&self.path, &self.config) {
             self.status = format!("Не удалось сохранить настройки: {error:#}");
@@ -1639,150 +1697,98 @@ impl HubApp {
     }
 
     fn show_connect(&mut self, ui: &mut egui::Ui) {
-        section_intro(ui, "Подключение", "Выбери тип устройства и способ получения настоящего показателя заряда.");
+        section_intro(
+            ui,
+            "Автоматическое подключение",
+            "Программа сама перебирает интерфейсы и проверяет источники заряда. Ручной выбор HID-интерфейса не нужен.",
+        );
 
-        ui.horizontal(|ui| {
-            ui.label("Тип устройства");
-            egui::ComboBox::from_id_salt("device-kind")
-                .selected_text(["Мышь", "Гарнитура", "Другое"][self.kind.min(2)])
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.kind, 0, "Мышь");
-                    ui.selectable_value(&mut self.kind, 1, "Гарнитура");
-                    ui.selectable_value(&mut self.kind, 2, "Другое");
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong("Поиск устройств с реальным зарядом");
+                    ui.label("Проверяются HID Battery Strength, Bluetooth Battery Level и Windows BatteryLevel.");
+                    ui.label("В список попадут только устройства, от которых удалось получить процент 0–100.");
                 });
+                if primary_action(ui, "Начать автоматический поиск", !self.auto_scanning).clicked() {
+                    self.start_auto_battery_scan();
+                }
+                if self.auto_scanning {
+                    ui.spinner();
+                }
+            });
+            if self.auto_scanning {
+                ui.label("Проверяю все обнаруженные интерфейсы. Обычные HID-данные мыши не считаются зарядом.");
+            }
         });
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.connection_mode, ConnectionMode::Usb, "USB / 2,4 ГГц");
-            ui.selectable_value(&mut self.connection_mode, ConnectionMode::BluetoothLe, "Bluetooth LE");
-            ui.selectable_value(&mut self.connection_mode, ConnectionMode::WindowsBattery, "Данные Windows");
-        });
-        ui.separator();
 
-        match self.connection_mode {
-            ConnectionMode::Usb => {
-                ui.heading("USB / 2,4 ГГц ресивер");
-                ui.label("Подключи ресивер и выбери его HID-интерфейс. Проверка выполняет только чтение.");
-                ui.horizontal(|ui| {
-                    if primary_action(ui, "Найти HID-интерфейсы", !self.channel_checking).clicked() {
-                        self.refresh_devices();
-                    }
-                    if self.channel_checking { ui.spinner(); }
-                    ui.label(format!("Найдено: {}", self.candidates.len()));
+        if let Some(report) = &self.auto_scan_report {
+            ui.add_space(12.0);
+            ui.heading("Результат последнего поиска");
+            ui.horizontal_wrapped(|ui| {
+                ui.group(|ui| {
+                    ui.label("HID-интерфейсы");
+                    ui.heading(report.checked_hid_interfaces.to_string());
+                    ui.label("проверено");
                 });
+                ui.group(|ui| {
+                    ui.label("Устройства");
+                    ui.heading(report.devices.len().to_string());
+                    ui.label("с реальным процентом");
+                });
+                ui.group(|ui| {
+                    ui.label("Не подтверждены");
+                    ui.heading(report.unsupported.len().to_string());
+                    ui.label("не добавлены");
+                });
+            });
 
-                if !self.candidates.is_empty() {
-                    let selected_name = self.candidates.get(self.selected)
-                        .map(|candidate| format!("{} · {:04X}:{:04X}", candidate.product_name, candidate.vendor_id, candidate.product_id))
-                        .unwrap_or_else(|| "Интерфейс не выбран".to_owned());
-                    egui::ComboBox::from_id_salt("receiver-interface")
-                        .selected_text(selected_name)
-                        .width(ui.available_width().min(560.0))
-                        .show_ui(ui, |ui| {
-                            for (index, candidate) in self.candidates.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected, index,
-                                    format!("{} · {:04X}:{:04X} · usage {:04X}:{:04X}",
-                                        candidate.product_name, candidate.vendor_id, candidate.product_id,
-                                        candidate.usage_page, candidate.usage));
-                            }
-                        });
-
-                    ui.add_space(8.0);
-                    if primary_action(ui, "Проверить канал и дескриптор", !self.channel_checking).clicked() {
-                        self.begin_channel_check();
-                    }
-                    if let Some(result) = &self.channel_check_result {
+            if !report.devices.is_empty() {
+                ui.add_space(8.0);
+                ui.heading("Добавленные источники");
+                for device in &report.devices {
+                    ui.push_id(&device.id, |ui| {
                         ui.group(|ui| {
-                            ui.strong("Результат проверки");
-                            ui.label(result);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong(&device.label);
+                                    ui.label(match device.transport {
+                                        DeviceTransport::Hid => format!("USB / HID · {:04X}:{:04X}", device.vendor_id, device.product_id),
+                                        DeviceTransport::BluetoothLe => "Bluetooth LE · Battery Level".to_owned(),
+                                        DeviceTransport::WindowsPnp => "Windows BatteryLevel".to_owned(),
+                                    });
+                                    ui.label(device.battery_source.as_deref().unwrap_or("Подтверждённый источник"));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.heading(device.battery.map(|value| format!("{value}%")).unwrap_or_else(|| "—".to_owned()));
+                                });
+                            });
                         });
-                    }
-                    if self.pending_hid.is_some() {
-                        ui.separator();
-                        ui.strong("Найдено стандартное поле Battery Strength");
-                        ui.label("Значение будет декодироваться по HID-дескриптору и его логическому диапазону. Случайные байты не используются.");
-                        ui.horizontal(|ui| {
-                            ui.label("Имя");
-                            ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(220.0));
-                        });
-                        if primary_action(ui, "Добавить устройство с этим источником", true).clicked() {
-                            self.add_checked_hid_device();
-                        }
-                    } else {
-                        ui.label("Процент появится только если HID-дескриптор явно объявляет Usage Page 0x06 / Usage 0x20 и логический диапазон 0–100.");
-                    }
-                } else {
-                    ui.label("Список пуст. Нажми «Найти HID-интерфейсы» после подключения ресивера.");
+                    });
                 }
+            }
 
-                ui.add_space(10.0);
-                ui.label("Проверка канала подтверждает только обмен HID-данными. Она не доказывает, что устройство передаёт заряд.");
-                ui.label("Некоторые 2,4 ГГц-ресиверы используют закрытые протоколы. Для них потребуется отдельный проверенный драйвер.");
-            }
-            ConnectionMode::BluetoothLe => {
-                ui.heading("Bluetooth Low Energy");
-                ui.label("Ищем устройства BLE и читаем стандартный Battery Service 0x180F / Battery Level 0x2A19.");
-                ui.label("Bluetooth Classic и закрытые фирменные сервисы здесь не сканируются.");
-                ui.horizontal(|ui| {
-                    if primary_action(ui, "Найти Bluetooth LE-устройства", !self.ble_scanning).clicked() {
-                        self.scan_bluetooth();
-                    }
-                    if self.ble_scanning { ui.spinner(); }
-                    ui.label(format!("Найдено: {}", self.ble_candidates.len()));
-                });
-                if !self.ble_candidates.is_empty() {
-                    egui::ComboBox::from_id_salt("ble-device")
-                        .selected_text(self.ble_candidates.get(self.selected_ble)
-                            .map(|device| device.name.clone())
-                            .unwrap_or_else(|| "Устройство не выбрано".to_owned()))
-                        .width(ui.available_width().min(500.0))
-                        .show_ui(ui, |ui| {
-                            for (index, device) in self.ble_candidates.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_ble, index,
-                                    format!("{} · {}", device.name, device.address));
-                            }
-                        });
-                    ui.horizontal(|ui| {
-                        ui.label("Имя");
-                        ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(220.0));
+            if !report.unsupported.is_empty() {
+                ui.add_space(8.0);
+                ui.heading("Найдено, но процент не подтверждён");
+                for message in &report.unsupported {
+                    ui.group(|ui| {
+                        ui.label(message);
                     });
-                    if primary_action(ui, "Добавить выбранное BLE-устройство", true).clicked() {
-                        self.add_ble_device();
-                    }
                 }
             }
-            ConnectionMode::WindowsBattery => {
-                ui.heading("Батарейные свойства Windows");
-                ui.label("Показывает устройства, для которых Windows уже предоставляет DEVPKEY_Device_BatteryLevel.");
-                ui.horizontal(|ui| {
-                    if primary_action(ui, "Найти батарейные устройства", !self.pnp_scanning).clicked() {
-                        self.scan_windows_batteries();
-                    }
-                    if self.pnp_scanning { ui.spinner(); }
-                    ui.label(format!("Найдено: {}", self.pnp_candidates.len()));
-                });
-                if !self.pnp_candidates.is_empty() {
-                    egui::ComboBox::from_id_salt("pnp-battery-device")
-                        .selected_text(self.pnp_candidates.get(self.selected_pnp)
-                            .map(|device| format!("{} · {}%", device.name, device.percent))
-                            .unwrap_or_else(|| "Устройство не выбрано".to_owned()))
-                        .width(ui.available_width().min(500.0))
-                        .show_ui(ui, |ui| {
-                            for (index, device) in self.pnp_candidates.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_pnp, index,
-                                    format!("{} · {}%", device.name, device.percent));
-                            }
-                        });
-                    ui.horizontal(|ui| {
-                        ui.label("Имя");
-                        ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(220.0));
-                    });
-                    if primary_action(ui, "Добавить выбранное устройство", true).clicked() {
-                        self.add_pnp_device();
-                    }
-                } else if !self.pnp_scanning {
-                    ui.label("Устройства появятся здесь, только если драйвер Windows действительно публикует процент заряда.");
+
+            if !report.errors.is_empty() {
+                ui.add_space(8.0);
+                ui.heading("Предупреждения");
+                for error in &report.errors {
+                    ui.label(error);
                 }
             }
+        } else {
+            ui.add_space(12.0);
+            ui.heading("Устройства появятся автоматически");
+            ui.label("Программа не сохранит мышь или гарнитуру, пока не получит настоящее показание заряда.");
         }
 
         ui.add_space(16.0);
@@ -1976,6 +1982,16 @@ impl eframe::App for HubApp {
                 UiMessage::PnpCandidates(Err(error)) => {
                     self.pnp_scanning = false;
                     self.status = format!("Поиск Windows BatteryLevel завершился ошибкой: {error}");
+                }
+                UiMessage::AutoBatteryScan(result) => {
+                    self.auto_scanning = false;
+                    match result {
+                        Ok(report) => self.finish_auto_battery_scan(report),
+                        Err(error) => {
+                            self.status = format!("Автопоиск не завершён: {error}");
+                            log_event("ERROR", &format!("Automatic battery discovery failed: {error}"));
+                        }
+                    }
                 }
                 UiMessage::ChannelCheck(result) => {
                     self.channel_checking = false;
