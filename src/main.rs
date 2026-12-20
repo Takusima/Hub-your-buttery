@@ -38,10 +38,13 @@ struct SavedDevice {
     path: String,
     vendor_id: u16,
     product_id: u16,
+    #[serde(default = "default_report_kind")]
     report_kind: ReportKind,
+    #[serde(default)]
     report_id: Option<u8>,
     report_length: usize,
     byte_offset: usize,
+    #[serde(default)]
     input_has_report_ids: bool,
 }
 
@@ -68,6 +71,10 @@ impl DeviceKind {
 enum ReportKind {
     Input,
     Feature,
+}
+
+fn default_report_kind() -> ReportKind {
+    ReportKind::Input
 }
 
 #[derive(Debug, Clone)]
@@ -368,6 +375,10 @@ fn capture_reports(candidate: &HidCandidate) -> Result<(ReportLayout, Vec<Captur
                 }
             }
             next_feature_poll = Instant::now() + FEATURE_POLL_INTERVAL;
+        }
+
+        if !input_available {
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -731,8 +742,8 @@ fn render_device_icon(kind: DeviceKind, percent: Option<u8>) -> Icon {
     }
 
     let text = percent
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "--".to_owned());
+        .map(|value| format!("{value}%"))
+        .unwrap_or_else(|| "--%".to_owned());
     let start_x = 31usize.saturating_sub(text.len() * 4);
     let color = [242, 238, 255, 255];
 
@@ -740,6 +751,8 @@ fn render_device_icon(kind: DeviceKind, percent: Option<u8>) -> Icon {
         let x = start_x + index * 4;
         if let Some(digit) = character.to_digit(10) {
             draw_digit(&mut pixels, x, 13, digit as usize, color);
+        } else if character == '%' {
+            draw_percent(&mut pixels, x, 13, color);
         } else {
             draw_dash(&mut pixels, x, 15, color);
         }
@@ -815,6 +828,14 @@ fn draw_digit(pixels: &mut [u8], x: usize, y: usize, digit: usize, color: [u8; 4
             }
         }
     }
+}
+
+fn draw_percent(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
+    put_pixel(pixels, x, y, color);
+    put_pixel(pixels, x + 2, y + 4, color);
+    put_pixel(pixels, x + 1, y + 1, color);
+    put_pixel(pixels, x + 1, y + 2, color);
+    put_pixel(pixels, x + 1, y + 3, color);
 }
 
 fn draw_dash(pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
