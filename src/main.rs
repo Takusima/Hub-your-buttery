@@ -444,12 +444,22 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                 ));
             }
             Ok(probe) => {
-                if is_dexp_gs_crush(&candidate) {
+                if is_dexp_gs_crush(&candidate) || candidate.vendor_id == 0x1D57 {
+                    let display_name = if is_dexp_gs_crush(&candidate) {
+                        "DEXP GS Crush"
+                    } else {
+                        "Xenta / 1D57 HID interface"
+                    };
+                    let mode = if is_dexp_gs_crush(&candidate) {
+                        dexp_connection_label(&candidate)
+                    } else {
+                        "режим не определён"
+                    };
                     report.unsupported.push(format!(
-                        "DEXP GS Crush · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Input samples: {:?}. Feature samples: {:?}. Формат батареи не подтверждён, устройство не добавлено.",
+                        "{display_name} · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Input samples: {:?}. Feature samples: {:?}. Формат батареи не подтверждён, устройство не добавлено.",
                         candidate.vendor_id,
                         candidate.product_id,
-                        dexp_connection_label(&candidate),
+                        mode,
                         candidate.interface_number,
                         candidate.usage_page,
                         candidate.usage,
@@ -461,7 +471,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                         probe.feature_samples,
                     ));
                     log_event("INFO", &format!(
-                        "DEXP GS Crush {:04X}:{:04X} interface {} HID sample; input={:?}; feature={:?}",
+                        "{display_name} {:04X}:{:04X} interface {} HID sample; input={:?}; feature={:?}",
                         candidate.vendor_id,
                         candidate.product_id,
                         candidate.interface_number,
@@ -471,9 +481,9 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                 }
             }
             Err(error) => {
-                if is_dexp_gs_crush(&candidate) {
+                if is_dexp_gs_crush(&candidate) || candidate.vendor_id == 0x1D57 {
                     report.unsupported.push(format!(
-                        "DEXP GS Crush · {:04X}:{:04X} · интерфейс {} · Usage {:04X}:{:04X}: {error}",
+                        "1D57 / DEXP HID interface {:04X}:{:04X} · интерфейс {} · Usage {:04X}:{:04X}: {error}",
                         candidate.vendor_id,
                         candidate.product_id,
                         candidate.interface_number,
