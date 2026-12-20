@@ -19,15 +19,26 @@ const SCAN_TIME: Duration = Duration::from_secs(30);
 const REPORT_BUFFER_SIZE: usize = 1024;
 const FEATURE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct AppConfig {
     devices: Vec<SavedDevice>,
     autostart: bool,
+    #[serde(default = "default_true")]
+    sound_enabled: bool,
+    sound_path: Option<String>,
+}
+fn default_true() -> bool { true }
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self { devices: Vec::new(), autostart: false, sound_enabled: true, sound_path: None }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedDevice {
     id: String, label: String, kind: DeviceKind, path: String, vendor_id: u16, product_id: u16,
+    #[serde(default)]
+    transport: DeviceTransport,
     #[serde(default = "default_report_kind")] report_kind: ReportKind,
     #[serde(default)] report_id: Option<u8>,
     report_length: usize, byte_offset: usize,
@@ -41,6 +52,13 @@ enum ReportKind { Input, Feature }
 fn default_report_kind() -> ReportKind { ReportKind::Input }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 enum DeviceKind { Mouse, Headset, Other }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+enum DeviceTransport {
+    #[default]
+    Hid,
+    BluetoothLe,
+}
 #[derive(Debug, Clone)]
 struct HidCandidate {
     path: String, product_name: String, manufacturer: String,
@@ -60,13 +78,124 @@ struct CapturedReport { kind: ReportKind, report_id: Option<u8>, data: Vec<u8> }
 struct ByteCandidate { kind: ReportKind, report_id: Option<u8>, report_length: usize, offset: usize, hits: usize }
 #[derive(Debug, Clone)]
 struct BatteryUpdate { id: String, percent: u8 }
+#[derive(Debug, Clone)]
+struct BleCandidate { address: String, name: String }
 #[derive(Debug)]
-enum UiMessage { Candidates(Result<Vec<HidCandidate>, String>), Scan(ScanResult) }
+enum UiMessage {
+    Candidates(Result<Vec<HidCandidate>, String>),
+    AutoDetected(Result<Vec<HidCandidate>, String>),
+    BleCandidates(Result<Vec<BleCandidate>, String>),
+    Scan(ScanResult),
+}
 #[derive(Debug)]
 struct ScanResult {
     selected: HidCandidate, current_percent: u8, layout: ReportLayout,
     frames: Vec<CapturedReport>, error: Option<String>,
 }
+
+const BATTERY_LEVEL_UUID: uuid::Uuid = uuid::Uuid::from_u128(0x0000_2A19_0000_1000_8000_0080_5F9B_34FB);
+
+fn scan_ble_candidates() -> Result<Vec<BleCandidate>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()
+        .context("Не удалось запустить BLE runtime")?;
+    runtime.block_on(async {
+        use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
+        use btleplug::platform::Manager;
+        let manager = Manager::new().await.context("Не удалось инициализировать Bluetooth LE")?;
+        let adapters = manager.adapters().await.context("Не удалось найти Bluetooth-адаптер")?;
+        let Some(adapter) = adapters.into_iter().next() else {
+            return Err(anyhow!("Bluetooth LE-адаптер не найден"));
+        };
+        adapter.start_scan(ScanFilter::default()).await.context("Не удалось начать BLE-сканирование")?;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let peripherals = adapter.peripherals().await.context("Не удалось получить BLE-устройства")?;
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
+        for peripheral in peripherals {
+            let address = peripheral.address().to_string();
+            if !seen.insert(address.clone()) { continue; }
+            let name = peripheral.properties().await.ok().flatten()
+                .and_then(|properties| properties.local_name)
+                .unwrap_or_else(|| "Bluetooth LE устройство".to_owned());
+            found.push(BleCandidate { address, name });
+        }
+        let _ = adapter.stop_scan().await;
+        found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(found)
+    })
+}
+
+fn start_ble_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<()> {
+    thread::Builder::new()
+        .name(format!("ble-battery-{}", profile.id))
+        .spawn(move || {
+            use btleplug::api::{Central, Manager as _, Peripheral as _};
+            use btleplug::platform::Manager;
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+                Ok(runtime) => runtime,
+                Err(_) => return,
+            };
+            runtime.block_on(async move {
+                let manager = match Manager::new().await {
+                    Ok(manager) => manager,
+                    Err(_) => return,
+                };
+                loop {
+                    if let Ok(adapters) = manager.adapters().await {
+                        'adapters: for adapter in adapters {
+                            let Ok(peripherals) = adapter.peripherals().await else { continue; };
+                            let Some(peripheral) = peripherals.into_iter()
+                                .find(|candidate| candidate.address().to_string().eq_ignore_ascii_case(&profile.path))
+                            else { continue; };
+
+                            let connected = peripheral.is_connected().await.unwrap_or(false);
+                            if !connected && peripheral.connect().await.is_err() { continue; }
+                            if peripheral.discover_services().await.is_ok() {
+                                let battery = peripheral.characteristics().into_iter()
+                                    .find(|characteristic| characteristic.uuid == BATTERY_LEVEL_UUID);
+                                if let Some(characteristic) = battery {
+                                    if let Ok(data) = peripheral.read(&characteristic).await {
+                                        if let Some(&level) = data.first().filter(|&&value| value <= 100) {
+                                            if sender.send(BatteryUpdate { id: profile.id.clone(), percent: level }).is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break 'adapters;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                }
+            });
+        })
+        .context("Не удалось запустить Bluetooth-монитор")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn play_notification_sound(custom_path: Option<&str>) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(sound: *const u16, module: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_ALIAS: u32 = 0x0001_0000;
+    const SND_FILENAME: u32 = 0x0002_0000;
+    if let Some(path) = custom_path.filter(|value| !value.trim().is_empty()) {
+        let wide: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        let ok = unsafe { PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_ASYNC | SND_NODEFAULT | SND_FILENAME) };
+        if ok != 0 { return; }
+    }
+    let alias: Vec<u16> = "SystemAsterisk".encode_utf16().chain(Some(0)).collect();
+    unsafe { let _ = PlaySoundW(alias.as_ptr(), std::ptr::null_mut(), SND_ASYNC | SND_NODEFAULT | SND_ALIAS); }
+}
+
+#[cfg(not(windows))]
+fn play_notification_sound(_custom_path: Option<&str>) {}
 
 fn config_path() -> Result<PathBuf> {
     let dirs=ProjectDirs::from("com","Takusima","HubYourButtery").ok_or_else(||anyhow!("Не удалось определить папку конфигурации"))?;
@@ -200,6 +329,8 @@ fn start_monitor(profile:SavedDevice,sender:Sender<BatteryUpdate>)->Result<()>{
 
 struct HubApp{
     config:AppConfig,path:PathBuf,candidates:Vec<HidCandidate>,selected:usize,kind:usize,label:String,
+    ble_candidates:Vec<BleCandidate>,selected_ble:usize,ble_scanning:bool,
+    known_paths:HashSet<String>,last_auto_scan:Instant,
     known_percent:String,byte_candidates:Vec<ByteCandidate>,selected_byte:usize,
     pending:Option<(HidCandidate,bool)>,status:String,scanning:bool,
     battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
@@ -208,13 +339,42 @@ struct HubApp{
 impl HubApp{
     fn new(config:AppConfig,path:PathBuf,battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>)->Self{
         let (ui_tx,ui_rx)=mpsc::channel();
-        let mut app=Self{config,path,candidates:Vec::new(),selected:0,kind:0,label:String::new(),known_percent:"80".into(),
-            byte_candidates:Vec::new(),selected_byte:0,pending:None,status:"Готово".into(),scanning:false,
+        let initial=enumerate_hid_candidates().unwrap_or_default();
+        let known_paths=initial.iter().map(|candidate|candidate.path.clone()).collect();
+        let mut app=Self{config,path,candidates:initial,selected:0,kind:0,label:String::new(),
+            ble_candidates:Vec::new(),selected_ble:0,ble_scanning:false,known_paths,last_auto_scan:Instant::now(),
+            known_percent:"80".into(),byte_candidates:Vec::new(),selected_byte:0,pending:None,status:"Готово".into(),scanning:false,
             battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new()};
         for device in app.config.devices.clone(){app.start_device_monitor(device);}app
     }
     fn start_device_monitor(&mut self,device:SavedDevice){
-        if self.monitor_started.insert(device.id.clone()){if let Err(e)=start_monitor(device,self.battery_tx.clone()){self.status=format!("Ошибка запуска мониторинга: {e:#}");}}
+        if self.monitor_started.insert(device.id.clone()){
+            let result=match device.transport {
+                DeviceTransport::Hid=>start_monitor(device,self.battery_tx.clone()),
+                DeviceTransport::BluetoothLe=>start_ble_monitor(device,self.battery_tx.clone()),
+            };
+            if let Err(e)=result{self.status=format!("Ошибка запуска мониторинга: {e:#}");}
+        }
+    }
+    fn play_sound(&self){if self.config.sound_enabled{play_notification_sound(self.config.sound_path.as_deref());}}
+    fn scan_bluetooth(&mut self){
+        if self.ble_scanning{return;}
+        self.ble_scanning=true;self.status="Поиск Bluetooth LE-устройств…".into();
+        let tx=self.ui_tx.clone();
+        thread::spawn(move||{let result=scan_ble_candidates().map_err(|error|format!("{error:#}"));let _=tx.send(UiMessage::BleCandidates(result));});
+    }
+    fn add_ble_device(&mut self){
+        let Some(candidate)=self.ble_candidates.get(self.selected_ble).cloned()else{self.status="Сначала выбери Bluetooth LE-устройство".into();return;};
+        if self.config.devices.iter().any(|device|device.path.eq_ignore_ascii_case(&candidate.address)){
+            self.status="Это Bluetooth-устройство уже добавлено".into();return;
+        }
+        let name=candidate.name.to_lowercase();
+        let kind=if name.contains("head")||name.contains("buds")||name.contains("ear")||name.contains("sound")||name.contains("zone"){DeviceKind::Headset}else{DeviceKind::Other};
+        let device=SavedDevice{id:format!("ble-{}",candidate.address.replace(':',"")),label:candidate.name,kind,
+            path:candidate.address,vendor_id:0,product_id:0,transport:DeviceTransport::BluetoothLe,
+            report_kind:ReportKind::Feature,report_id:None,report_length:1,byte_offset:0,input_has_report_ids:false,battery:None,connected:false};
+        self.config.devices.push(device.clone());self.save();self.start_device_monitor(device);self.play_sound();
+        self.status="Bluetooth LE-устройство добавлено. Ожидаю стандартный Battery Service (2A19)…".into();
     }
     fn save(&mut self){if let Err(e)=save_config(&self.path,&self.config){self.status=format!("Не удалось сохранить настройки: {e:#}");}}
     fn refresh_devices(&mut self){
@@ -247,16 +407,40 @@ impl HubApp{
 impl eframe::App for HubApp{
     fn ui(&mut self, ui_root: &mut egui::Ui, _frame:&mut eframe::Frame){
         let ctx = ui_root.ctx().clone();
+        let mut style=(*ctx.style()).clone();
+        style.visuals=egui::Visuals::dark();
+        style.visuals.window_fill=egui::Color32::from_rgb(19,17,28);
+        style.visuals.panel_fill=egui::Color32::from_rgb(20,18,30);
+        style.visuals.widgets.noninteractive.bg_fill=egui::Color32::from_rgb(34,30,48);
+        style.visuals.widgets.inactive.bg_fill=egui::Color32::from_rgb(44,37,62);
+        style.visuals.widgets.hovered.bg_fill=egui::Color32::from_rgb(77,51,110);
+        style.visuals.widgets.active.bg_fill=egui::Color32::from_rgb(111,73,157);
+        style.visuals.selection.bg_fill=egui::Color32::from_rgb(112,72,165);
+        style.visuals.override_text_color=Some(egui::Color32::from_rgb(237,230,248));
+        ctx.set_style(style);
         while let Ok(update)=self.battery_rx.try_recv(){if let Some(d)=self.config.devices.iter_mut().find(|d|d.id==update.id){d.battery=Some(update.percent);d.connected=true;}}
         while let Ok(message)=self.ui_rx.try_recv(){match message{
-            UiMessage::Candidates(Ok(list))=>{self.candidates=list;self.selected=0;self.status=format!("Обнаружено интерфейсов: {}",self.candidates.len());}
+            UiMessage::Candidates(Ok(list))=>{self.candidates=list;self.selected=0;self.status=format!("Обнаружено HID-интерфейсов: {}",self.candidates.len());}
             UiMessage::Candidates(Err(e))=>self.status=format!("Ошибка поиска: {e}"),
+            UiMessage::AutoDetected(Ok(list))=>{
+                let current:HashSet<String>=list.iter().map(|candidate|candidate.path.clone()).collect();
+                let new_count=list.iter().filter(|candidate|!self.known_paths.contains(&candidate.path)).count();
+                if new_count>0{self.play_sound();self.status=format!("Обнаружено новых HID-интерфейсов: {new_count}");self.candidates=list.clone();self.selected=0;}
+                self.known_paths=current;
+            }
+            UiMessage::AutoDetected(Err(_))=>{},
+            UiMessage::BleCandidates(Ok(list))=>{self.ble_scanning=false;self.ble_candidates=list;self.selected_ble=0;self.status=format!("Найдено Bluetooth LE-устройств: {}",self.ble_candidates.len());}
+            UiMessage::BleCandidates(Err(error))=>{self.ble_scanning=false;self.status=format!("Bluetooth LE: {error}");}
             UiMessage::Scan(result)=>self.finish_scan(result),
         }}
+        if self.last_auto_scan.elapsed()>=Duration::from_secs(5){
+            self.last_auto_scan=Instant::now();let tx=self.ui_tx.clone();
+            thread::spawn(move||{let result=enumerate_hid_candidates().map_err(|error|format!("{error:#}"));let _=tx.send(UiMessage::AutoDetected(result));});
+        }
         egui::Panel::top("header").show(ui_root,|ui|{
             ui.horizontal(|ui|{
-                ui.heading(egui::RichText::new("HUB YOUR BUTTERY").size(23.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("DEVICE MANAGER").small().color(egui::Color32::from_rgb(170,140,220)));});
+                ui.heading(egui::RichText::new("HUB YOUR BUTTERY").size(24.0).strong().color(egui::Color32::from_rgb(195,153,255)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("WIRELESS BATTERY MANAGER").small().color(egui::Color32::from_rgb(158,137,184)));});
             });
         });
         egui::Panel::left("sidebar").resizable(false).default_size(190.0).show(ui_root,|ui|{
@@ -317,14 +501,44 @@ impl eframe::App for HubApp{
                         let name=if self.label.trim().is_empty(){candidate.product_name.clone()}else{self.label.trim().to_owned()};
                         let device=SavedDevice{id:format!("{:04x}{:04x}-{}",candidate.vendor_id,candidate.product_id,self.config.devices.len()+1),
                             label:name,kind:match self.kind{0=>DeviceKind::Mouse,1=>DeviceKind::Headset,_=>DeviceKind::Other},
-                            path:candidate.path,vendor_id:candidate.vendor_id,product_id:candidate.product_id,
+                            path:candidate.path,vendor_id:candidate.vendor_id,product_id:candidate.product_id,transport:DeviceTransport::Hid,
                             report_kind:c.kind,report_id:c.report_id,report_length:c.report_length,byte_offset:c.offset,input_has_report_ids:has_ids,battery:None,connected:false};
-                        self.config.devices.push(device.clone());self.save();self.start_device_monitor(device);
+                        self.config.devices.push(device.clone());self.save();self.start_device_monitor(device);self.play_sound();
                         self.byte_candidates.clear();self.pending=None;self.status="Устройство сохранено".into();
                     }
                 }
             }
-            ui.add_space(10.0);ui.label(egui::RichText::new(&self.status).color(egui::Color32::from_rgb(185,160,230)));
+            ui.add_space(16.0);
+            ui.separator();
+            ui.heading("Bluetooth LE");
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!self.ble_scanning,egui::Button::new("Найти Bluetooth-устройства")).clicked(){self.scan_bluetooth();}
+                if self.ble_scanning{ui.spinner();}
+                ui.label(format!("Найдено: {}",self.ble_candidates.len()));
+            });
+            if !self.ble_candidates.is_empty(){
+                egui::ComboBox::from_label("Bluetooth-устройство")
+                    .selected_text(self.ble_candidates.get(self.selected_ble).map(|d|format!("{} · {}",d.name,d.address)).unwrap_or_else(||"Не выбрано".into()))
+                    .show_ui(ui,|ui|{
+                        for(index,device)in self.ble_candidates.iter().enumerate(){ui.selectable_value(&mut self.selected_ble,index,format!("{} · {}",device.name,device.address));}
+                    });
+                if ui.button("Добавить Bluetooth LE-устройство").clicked(){self.add_ble_device();}
+            }
+            ui.add_space(16.0);
+            ui.separator();
+            ui.heading("Звук подключений");
+            if ui.checkbox(&mut self.config.sound_enabled,"Проигрывать звук при обнаружении нового устройства").changed(){self.save();}
+            ui.horizontal(|ui|{
+                if ui.button("Выбрать WAV…").clicked(){
+                    if let Some(path)=rfd::FileDialog::new().add_filter("Звуки WAV",&["wav"]).pick_file(){
+                        self.config.sound_path=Some(path.to_string_lossy().to_string());self.save();self.status="Звук уведомления выбран".into();
+                    }
+                }
+                if ui.button("Тест звука").clicked(){play_notification_sound(self.config.sound_path.as_deref());}
+                if ui.button("Системный звук").clicked(){self.config.sound_path=None;self.save();}
+            });
+            ui.label(self.config.sound_path.as_deref().unwrap_or("Используется системный звук Windows"));
+            ui.add_space(10.0);ui.label(egui::RichText::new(&self.status).color(egui::Color32::from_rgb(190,158,235)));
         });
         ctx.request_repaint_after(Duration::from_millis(250));
     }
