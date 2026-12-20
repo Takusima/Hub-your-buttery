@@ -96,6 +96,8 @@ struct HidBatteryField {
     bit_size: u8,
     logical_minimum: i32,
     logical_maximum: i32,
+    #[serde(default)]
+    signature: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -386,10 +388,16 @@ fn make_hid_saved_device(
         candidate.product_id,
         candidate.path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
     let name = candidate.product_name.clone();
+    let source = if field.signature.is_some() {
+        "Xenta-compatible battery frame · 03 55 40 01"
+    } else {
+        "HID Battery Strength"
+    };
+    let kind = if field.signature.is_some() { DeviceKind::Mouse } else { guess_device_kind(&name) };
     SavedDevice {
         id,
         label: name.clone(),
-        kind: guess_device_kind(&name),
+        kind,
         path: candidate.path,
         vendor_id: candidate.vendor_id,
         product_id: candidate.product_id,
@@ -397,7 +405,7 @@ fn make_hid_saved_device(
         battery_field: Some(field),
         battery: Some(percent),
         connected: true,
-        battery_source: Some("HID Battery Strength".to_owned()),
+        battery_source: Some(source.to_owned()),
     }
 }
 
@@ -799,6 +807,7 @@ fn parse_report_descriptor(bytes: &[u8]) -> ReportLayout {
                                 bit_size: global.report_size as u8,
                                 logical_minimum: global.logical_minimum,
                                 logical_maximum: global.logical_maximum,
+                                signature: None,
                             });
                         }
                     }
@@ -886,6 +895,11 @@ fn decode_hid_battery_report(
     } else {
         report
     };
+    if let Some(signature) = &field.signature {
+        if !payload.starts_with(signature) {
+            return None;
+        }
+    }
     decode_battery_payload(field, payload)
 }
 
@@ -898,6 +912,29 @@ fn decode_battery_report_fields(
         .filter(|field| field.kind == kind)
         .find_map(|field| decode_hid_battery_report(field, layout.has_report_ids, report)
             .map(|percent| (field.clone(), percent)))
+}
+
+fn decode_xenta_battery_frame(report: &[u8]) -> Option<u8> {
+    if report.len() < 5
+        || report[..4] != [0x03, 0x55, 0x40, 0x01]
+        || report[4] > 100
+    {
+        return None;
+    }
+    Some(report[4])
+}
+
+fn xenta_battery_field() -> HidBatteryField {
+    HidBatteryField {
+        kind: ReportKind::Input,
+        report_id: Some(0x03),
+        report_length: 4,
+        bit_offset: 24,
+        bit_size: 8,
+        logical_minimum: 0,
+        logical_maximum: 100,
+        signature: Some(vec![0x55, 0x40, 0x01]),
+    }
 }
 
 fn format_hid_sample(bytes: &[u8]) -> String {
@@ -922,6 +959,8 @@ fn probe_hid_candidate(
     let started = Instant::now();
     let mut next_feature_read = Instant::now();
     let mut input_available = !layout.input_reports.is_empty();
+    let mut last_xenta_percent = None;
+    let mut xenta_matching_frames = 0u8;
     let mut buffer = [0u8; REPORT_BUFFER_SIZE];
 
     while started.elapsed() < timeout {
@@ -929,9 +968,27 @@ fn probe_hid_candidate(
             match device.read_timeout(&mut buffer, 100) {
                 Ok(length) if length > 0 => {
                     result.input_frames += 1;
-                    if is_dexp_gs_crush(candidate) && result.input_samples.len() < 6 {
+                    if candidate.vendor_id == 0x1D57 && result.input_samples.len() < 6 {
                         result.input_samples.push(format_hid_sample(&buffer[..length]));
                     }
+
+                    // Recognize the complete PAW3311/Xenta wireless battery frame,
+                    // and require three repeated valid readings before accepting it.
+                    if result.battery_percent.is_none() && candidate.vendor_id == 0x1D57 {
+                        if let Some(percent) = decode_xenta_battery_frame(&buffer[..length]) {
+                            if last_xenta_percent == Some(percent) {
+                                xenta_matching_frames = xenta_matching_frames.saturating_add(1);
+                            } else {
+                                last_xenta_percent = Some(percent);
+                                xenta_matching_frames = 1;
+                            }
+                            if xenta_matching_frames >= 3 {
+                                result.battery_field = Some(xenta_battery_field());
+                                result.battery_percent = Some(percent);
+                            }
+                        }
+                    }
+
                     if result.battery_percent.is_none() {
                         if let Some((field, percent)) = decode_battery_report_fields(
                             &layout,
@@ -958,7 +1015,7 @@ fn probe_hid_candidate(
                 if let Ok(length) = device.get_feature_report(&mut feature) {
                     if length > 0 {
                         result.feature_reads += 1;
-                        if is_dexp_gs_crush(candidate) && result.feature_samples.len() < 6 {
+                        if candidate.vendor_id == 0x1D57 && result.feature_samples.len() < 6 {
                             result.feature_samples.push(format_hid_sample(&feature[..length]));
                         }
                         if result.battery_percent.is_none() {
@@ -1891,6 +1948,21 @@ mod tests {
     }
 
     #[test]
+    fn xenta_battery_parser_requires_the_entire_known_frame() {
+        assert_eq!(decode_xenta_battery_frame(&[0x03, 0x55, 0x40, 0x01, 0x50]), Some(80));
+        assert_eq!(decode_xenta_battery_frame(&[0x03, 0x55, 0x40, 0x02, 0x50]), None);
+        assert_eq!(decode_xenta_battery_frame(&[0x03, 0x55, 0x40, 0x01, 0x65]), None);
+        assert_eq!(decode_xenta_battery_frame(&[0x03, 0x55, 0x40, 0x01]), None);
+    }
+
+    #[test]
+    fn xenta_profile_rechecks_signature_after_discovery() {
+        let field = xenta_battery_field();
+        assert_eq!(decode_hid_battery_report(&field, true, &[0x03, 0x55, 0x40, 0x01, 0x50]), Some(80));
+        assert_eq!(decode_hid_battery_report(&field, true, &[0x03, 0x55, 0x40, 0x02, 0x50]), None);
+    }
+
+    #[test]
     fn decodes_only_descriptor_defined_battery_payload() {
         let field = HidBatteryField {
             kind: ReportKind::Input,
@@ -1900,6 +1972,7 @@ mod tests {
             bit_size: 8,
             logical_minimum: 0,
             logical_maximum: 100,
+            signature: None,
         };
         assert_eq!(decode_battery_payload(&field, &[73]), Some(73));
         assert_eq!(decode_battery_payload(&field, &[101]), None);
