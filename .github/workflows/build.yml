@@ -2,7 +2,7 @@ name: build-windows
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "research/extract-dexp-gs-crush"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:

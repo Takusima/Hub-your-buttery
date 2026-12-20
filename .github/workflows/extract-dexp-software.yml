@@ -1,0 +1,78 @@
+name: extract-official-dexp-software
+
+on:
+  push:
+    branches:
+      - "research/extract-dexp-gs-crush"
+    paths:
+      - ".github/workflows/extract-dexp-software.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Install extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y innoextract binutils file p7zip-full
+
+      - name: Download official DNS archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/archive work/extracted work/analysis
+          curl --fail --location --retry 3 \
+            "https://drv.dns-shop.ru/drivers/oth/P/programma-nastrojki-gs-crush_prilozenie_173326_19062026.zip" \
+            --output work/gs-crush-official.zip
+          sha256sum work/gs-crush-official.zip | tee work/analysis/source-sha256.txt
+          unzip -q work/gs-crush-official.zip -d work/archive
+          find work/archive -maxdepth 4 -type f -printf '%p\t%s bytes\n' \
+            | tee work/analysis/archive-files.txt
+
+      - name: Extract Inno Setup payload without executing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$(find work/archive -type f -iname 'GS_Crush_Setup.exe' -print -quit)"
+          test -n "$installer"
+          innoextract --list "$installer" > work/analysis/inno-file-list.txt
+          innoextract --extract --output-dir=work/extracted "$installer" \
+            2>&1 | tee work/analysis/innoextract.log
+
+      - name: Inventory binaries and imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          find work/extracted -type f -printf '%p\t%s bytes\n' \
+            | sort > work/analysis/extracted-files.txt
+          while IFS= read -r -d '' f; do
+            {
+              echo "===== $f ====="
+              file "$f"
+              case "$f" in
+                *.exe|*.EXE|*.dll|*.DLL)
+                  objdump -p "$f" 2>/dev/null | sed -n '/The Import Tables/,/The Function Table/p' | head -n 180 || true
+                  strings -el "$f" 2>/dev/null | grep -Ei 'battery|power|hid|usb|receiver|dexp|crush|device|feature|report|dpi|firmware|wireless' | head -n 120 || true
+                  strings -a "$f" 2>/dev/null | grep -Ei 'battery|power|hid|usb|receiver|dexp|crush|device|feature|report|dpi|firmware|wireless' | head -n 120 || true
+                  ;;
+              esac
+              echo
+            } >> work/analysis/binary-report.txt
+          done < <(find work/extracted -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0)
+          find work/extracted -type f -print0 | sort -z | xargs -0 sha256sum \
+            > work/analysis/extracted-sha256.txt
+
+      - name: Upload extracted vendor software for analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: dexp-gs-crush-extracted-vendor-software
+          path: |
+            work/extracted/
+            work/analysis/
+          if-no-files-found: error
+          retention-days: 14

@@ -385,17 +385,23 @@ fn make_ble_saved_device(candidate: BleCandidate, percent: u8) -> SavedDevice {
     }
 }
 
+fn is_dexp_gs_crush_battery_field(field: &HidBatteryField) -> bool {
+    field.kind == ReportKind::Input
+        && field.report_id == Some(0x11)
+        && field.signature.as_deref() == Some(&[0x11, 0x48][..])
+}
+
 fn make_hid_saved_device(
     candidate: HidCandidate,
     field: HidBatteryField,
-    percent: u8,
+    percent: Option<u8>,
 ) -> SavedDevice {
     let id = format!("{:04x}{:04x}-{:016x}",
         candidate.vendor_id,
         candidate.product_id,
         candidate.path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
     let name = candidate.product_name.clone();
-    let dexp_protocol = field.status_check.is_some();
+    let dexp_protocol = is_dexp_gs_crush_battery_field(&field);
     let source = if dexp_protocol {
         "DEXP GS Crush · vendor HID report 0x4811"
     } else if field.signature.is_some() {
@@ -414,7 +420,7 @@ fn make_hid_saved_device(
         product_id: candidate.product_id,
         transport: DeviceTransport::Hid,
         battery_field: Some(field),
-        battery: Some(percent),
+        battery: percent,
         connected: true,
         battery_source: Some(source.to_owned()),
     }
@@ -428,10 +434,28 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
         ..Default::default()
     };
 
-    // Probe each HID collection independently. No arbitrary byte matching,
-    // output reports or vendor writes are used.
+    // The official DEXP utility opens this exact input collection and listens
+    // continuously. Its descriptor does not reliably advertise the vendor
+    // report, so do not gate the reader on parsed descriptor report counts.
     let (sender, receiver) = mpsc::channel();
+    let mut probes_started = 0usize;
     for candidate in candidates {
+        if is_dexp_gs_crush_receiver(&candidate) {
+            report.devices.push(make_hid_saved_device(
+                candidate,
+                dexp_gs_crush_battery_field(),
+                None,
+            ));
+            continue;
+        }
+
+        // FF02:0002 on this receiver is a separate control/configuration
+        // collection, not the incoming battery report channel.
+        if candidate.vendor_id == 0x1D57 && candidate.product_id == 0xA001 {
+            continue;
+        }
+
+        probes_started += 1;
         let tx = sender.clone();
         thread::spawn(move || {
             let result = probe_hid_candidate(&candidate, Duration::from_secs(3))
@@ -441,7 +465,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
     }
     drop(sender);
 
-    for _ in 0..report.checked_hid_interfaces {
+    for _ in 0..probes_started {
         let Ok((candidate, result)) = receiver.recv_timeout(Duration::from_secs(4)) else {
             report.errors.push("Одна из HID-проверок не завершилась вовремя.".to_owned());
             break;
@@ -451,7 +475,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                 report.devices.push(make_hid_saved_device(
                     candidate,
                     probe.battery_field.expect("checked above"),
-                    probe.battery_percent.expect("checked above"),
+                    probe.battery_percent,
                 ));
             }
             Ok(probe) => {
@@ -467,7 +491,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
                         "режим не определён"
                     };
                     report.unsupported.push(format!(
-                        "{display_name} · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Input samples: {:?}. Feature samples: {:?}. Формат батареи не подтверждён, устройство не добавлено.",
+                        "{display_name} · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Input samples: {:?}. Feature samples: {:?}. Формат батареи не подтверждён.",
                         candidate.vendor_id,
                         candidate.product_id,
                         mode,
@@ -917,6 +941,13 @@ fn decode_hid_battery_report(
     has_report_ids: bool,
     report: &[u8],
 ) -> Option<u8> {
+    if is_dexp_gs_crush_battery_field(field) {
+        if !has_report_ids || report.first().copied() != Some(0x11) {
+            return None;
+        }
+        return decode_dexp_gs_crush_input_report(report);
+    }
+
     let payload = if has_report_ids {
         if report.first().copied() != field.report_id { return None; }
         report.get(1..)?
@@ -983,29 +1014,43 @@ fn dexp_gs_crush_battery_field() -> HidBatteryField {
         logical_minimum: 0,
         logical_maximum: 100,
         signature: Some(vec![0x11, 0x48]),
-        // The vendor report carries a state byte before the percentage.
-        // The official utility handles states 2 and 3 as battery states.
-        status_check: Some(HidStatusCheck {
-            byte_offset: 2,
-            allowed_values: vec![0x02, 0x03],
-        }),
+        status_check: None,
     }
+}
+
+// Decompiled from the official GS_Crush.exe receive worker and UI handler.
+// HIDAPI returns the report ID in byte 0. The remaining bytes begin with
+// 11 48, followed by state and percentage.
+fn decode_dexp_gs_crush_input_report(report: &[u8]) -> Option<u8> {
+    if report.len() < 5 || report[..3] != [0x11, 0x11, 0x48] {
+        return None;
+    }
+
+    match report[3] {
+        0x02 => Some(100),
+        0x03 => None,
+        _ if report[4] <= 100 => Some(report[4]),
+        _ => None,
+    }
+}
+
+fn is_dexp_gs_crush_status_only_report(field: &HidBatteryField, report: &[u8]) -> bool {
+    is_dexp_gs_crush_battery_field(field)
+        && report.len() >= 4
+        && report[..3] == [0x11, 0x11, 0x48]
+        && report[3] == 0x03
 }
 
 fn decode_dexp_gs_crush_battery_report(
     candidate: &HidCandidate,
-    layout: &ReportLayout,
     report: &[u8],
 ) -> Option<(HidBatteryField, u8)> {
-    if !is_dexp_gs_crush_receiver(candidate)
-        || !layout.has_report_ids
-        || !layout.input_reports.iter().any(|item| item.report_id == Some(0x11))
-    {
+    if !is_dexp_gs_crush_receiver(candidate) {
         return None;
     }
 
     let field = dexp_gs_crush_battery_field();
-    decode_hid_battery_report(&field, true, report).map(|percent| (field, percent))
+    decode_dexp_gs_crush_input_report(report).map(|percent| (field, percent))
 }
 
 fn format_hid_sample(bytes: &[u8]) -> String {
@@ -1063,7 +1108,6 @@ fn probe_hid_candidate(
                     if result.battery_percent.is_none() {
                         if let Some((field, percent)) = decode_dexp_gs_crush_battery_report(
                             candidate,
-                            &layout,
                             &buffer[..length],
                         ) {
                             result.battery_field = Some(field);
@@ -1145,13 +1189,45 @@ fn dexp_connection_label(candidate: &HidCandidate) -> &'static str {
 fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sender<BatteryUpdate>) {
     let Some(field) = profile.battery_field.as_ref() else { return; };
     let mut last_value = None;
+    let mut status_only_active = false;
     loop {
         let percent = match field.kind {
             ReportKind::Input => {
                 let mut buffer = [0u8; REPORT_BUFFER_SIZE];
-                match handle.read_timeout(&mut buffer, 1000) {
-                    Ok(0) => continue,
-                    Ok(length) => decode_hid_battery_report(field, field.report_id.is_some(), &buffer[..length]),
+                let dexp_protocol = is_dexp_gs_crush_battery_field(field);
+                let read_result = if dexp_protocol {
+                    // The vendor utility sets non-blocking mode and reads up
+                    // to 100 bytes per pass, sleeping 10 ms when no frame exists.
+                    handle.read(&mut buffer[..100])
+                } else {
+                    handle.read_timeout(&mut buffer, 1000)
+                };
+
+                match read_result {
+                    Ok(0) => {
+                        if dexp_protocol {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        continue;
+                    }
+                    Ok(length) => {
+                        let report = &buffer[..length];
+                        if is_dexp_gs_crush_status_only_report(field, report) {
+                            if !status_only_active {
+                                let _ = sender.send(BatteryUpdate {
+                                    id: profile.id.clone(),
+                                    percent: None,
+                                    source: "DEXP GS Crush: состояние 0x03, процент не передан".to_owned(),
+                                    connected: true,
+                                });
+                            }
+                            status_only_active = true;
+                            last_value = None;
+                            continue;
+                        }
+                        status_only_active = false;
+                        decode_hid_battery_report(field, field.report_id.is_some(), report)
+                    }
                     Err(_) => return,
                 }
             }
@@ -1221,12 +1297,34 @@ fn start_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<
                 }
             };
 
+            let waiting_source = if profile.battery_field.as_ref()
+                .is_some_and(is_dexp_gs_crush_battery_field)
+            {
+                "DEXP GS Crush: слушаю входящие отчёты приёмника FF01:0001".to_owned()
+            } else {
+                "HID: устройство подключено, ожидаю Battery Strength".to_owned()
+            };
             let _ = sender.send(BatteryUpdate {
                 id: profile.id.clone(),
                 percent: None,
-                source: "HID: устройство подключено, ожидаю Battery Strength".to_owned(),
+                source: waiting_source,
                 connected: true,
             });
+            if profile.battery_field.as_ref().is_some_and(is_dexp_gs_crush_battery_field) {
+                if let Err(error) = handle.set_blocking_mode(false) {
+                    log_event("ERROR", &format!("Could not enable non-blocking DEXP HID reads: {error}"));
+                    let _ = sender.send(BatteryUpdate {
+                        id: profile.id.clone(),
+                        percent: None,
+                        source: format!("DEXP GS Crush: не удалось включить non-blocking HID: {error}"),
+                        connected: false,
+                    });
+                    drop(handle);
+                    drop(api);
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            }
             monitor_open_device(&handle, &profile, &sender);
             let _ = sender.send(BatteryUpdate {
                 id: profile.id.clone(),
@@ -1348,8 +1446,13 @@ impl HubApp {
         let mut duplicates = 0usize;
 
         for device in report.devices.iter().cloned() {
-            // A profile is eligible only when discovery has a live device-reported percentage.
-            if device.battery.is_none_or(|value| value > 100) {
+            // DEXP is saved after the official receiver collection is found.
+            // Its battery value arrives asynchronously on the persistent reader.
+            let dexp_waiting_for_report = device.vendor_id == 0x1D57
+                && device.product_id == 0xA001
+                && device.battery_field.as_ref()
+                    .is_some_and(is_dexp_gs_crush_battery_field);
+            if device.battery.is_none_or(|value| value > 100) && !dexp_waiting_for_report {
                 continue;
             }
 
@@ -1373,8 +1476,18 @@ impl HubApp {
         }
 
         let unsupported_count = report.unsupported.len();
+        let dexp_waiting = report.devices.iter().any(|device| {
+            device.vendor_id == 0x1D57
+                && device.product_id == 0xA001
+                && device.battery_field.as_ref()
+                    .is_some_and(is_dexp_gs_crush_battery_field)
+        });
         self.status = if added > 0 {
-            format!("Автопоиск завершён: добавлено устройств с реальным зарядом — {added}.")
+            let mut message = format!("Автопоиск завершён: добавлено устройств — {added}.");
+            if dexp_waiting {
+                message.push_str(" DEXP GS Crush найден, ожидаю входящий отчёт с уровнем заряда.");
+            }
+            message
         } else if duplicates > 0 {
             format!("Автопоиск завершён: найдены только уже сохранённые устройства ({duplicates}).")
         } else {
@@ -1567,7 +1680,7 @@ impl HubApp {
             ui.add_space(8.0);
             ui.group(|ui| {
                 ui.strong("Пока нет сохранённых устройств");
-                ui.label("Заряд не будет придуман: устройство появится здесь только после успешного чтения процента из его протокола.");
+                ui.label("Процент появляется после подтверждённого отчёта. DEXP GS Crush можно добавить по точному интерфейсу ресивера и дождаться первого кадра.");
                 ui.label("Для DEXP GS Crush подключи комплектный ресивер 2,4 ГГц.");
             });
         } else {
@@ -1601,7 +1714,7 @@ impl HubApp {
         if self.config.devices.is_empty() {
             ui.group(|ui| {
                 ui.heading("Список пуст");
-                ui.label("Добавь устройство через автоматическую проверку. Пустые профили не создаются.");
+                ui.label("Автопоиск сохраняет только подтверждённые источники. Для DEXP GS Crush допускается ожидание первого входящего отчёта после обнаружения точного канала ресивера.");
                 if primary_action(ui, "Найти устройства", true).clicked() {
                     self.page = AppPage::Connect;
                     self.start_auto_battery_scan();
@@ -2131,7 +2244,7 @@ mod tests {
     }
 
     #[test]
-    fn dexp_battery_frame_requires_report_header_state_and_valid_percent() {
+    fn dexp_battery_frame_matches_official_state_handling() {
         let candidate = HidCandidate {
             path: "hid#receiver".to_owned(),
             product_name: "2.4G Receiver".to_owned(),
@@ -2142,27 +2255,64 @@ mod tests {
             usage_page: 0xFF01,
             usage: 0x0001,
         };
-        let layout = ReportLayout {
-            has_report_ids: true,
-            input_reports: vec![ReportDefinition { report_id: Some(0x11), payload_length: 4 }],
-            ..Default::default()
-        };
+
         assert_eq!(
-            decode_dexp_gs_crush_battery_report(&candidate, &layout, &[0x11, 0x11, 0x48, 0x02, 73])
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x11, 0x11, 0x48, 0x00, 73])
                 .map(|(_, value)| value),
             Some(73)
         );
         assert_eq!(
-            decode_dexp_gs_crush_battery_report(&candidate, &layout, &[0x11, 0x11, 0x48, 0x03, 0])
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x11, 0x11, 0x48, 0x01, 0])
                 .map(|(_, value)| value),
             Some(0)
         );
-        assert_eq!(decode_dexp_gs_crush_battery_report(
-            &candidate, &layout, &[0x11, 0x11, 0x48, 0x01, 73]), None);
-        assert_eq!(decode_dexp_gs_crush_battery_report(
-            &candidate, &layout, &[0x11, 0x11, 0x49, 0x02, 73]), None);
-        assert_eq!(decode_dexp_gs_crush_battery_report(
-            &candidate, &layout, &[0x11, 0x11, 0x48, 0x02, 101]), None);
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x11, 0x11, 0x48, 0x02, 73])
+                .map(|(_, value)| value),
+            Some(100)
+        );
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x11, 0x11, 0x48, 0x03, 73]),
+            None
+        );
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x11, 0x11, 0x48, 0x01, 101]),
+            None
+        );
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x11, 0x11, 0x49, 0x01, 73]),
+            None
+        );
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &[0x10, 0x11, 0x48, 0x01, 73]),
+            None
+        );
+    }
+
+    #[test]
+    fn dexp_state_three_is_reported_as_status_not_a_percentage() {
+        let field = dexp_gs_crush_battery_field();
+        assert!(is_dexp_gs_crush_status_only_report(
+            &field,
+            &[0x11, 0x11, 0x48, 0x03, 88]
+        ));
+        assert!(!is_dexp_gs_crush_status_only_report(
+            &field,
+            &[0x11, 0x11, 0x48, 0x01, 88]
+        ));
+    }
+
+    #[test]
+    fn dexp_decoder_does_not_depend_on_report_descriptor_metadata() {
+        let field = dexp_gs_crush_battery_field();
+        assert_eq!(
+            decode_hid_battery_report(&field, true, &[0x11, 0x11, 0x48, 0x00, 64]),
+            Some(64)
+        );
+        assert_eq!(
+            decode_hid_battery_report(&field, true, &[0x11, 0x11, 0x48, 0x02, 12]),
+            Some(100)
+        );
     }
 
     #[test]
