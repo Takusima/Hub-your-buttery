@@ -873,9 +873,10 @@ fn run() -> Result<()> {
     let mut builder = EventLoopBuilder::<UserEvent>::with_user_event();
     let event_loop = builder.build();
     let proxy = event_loop.create_proxy();
+    let menu_proxy = proxy.clone();
 
     MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-        let _ = proxy.send_event(UserEvent::Menu(event));
+        let _ = menu_proxy.send_event(UserEvent::Menu(event));
     })));
 
     let mut battery_state = HashMap::<String, u8>::new();
