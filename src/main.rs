@@ -340,6 +340,7 @@ struct HubApp{
     taskbar_snapshot:Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
     taskbar_actions:Receiver<taskbar_widget::TaskbarAction>,
     exiting:bool,
+    window_hidden:bool,
 }
 impl HubApp{
     fn new(config:AppConfig,path:PathBuf,battery_rx:Receiver<BatteryUpdate>,battery_tx:Sender<BatteryUpdate>,
@@ -350,7 +351,7 @@ impl HubApp{
         let mut app=Self{config,path,candidates:initial,selected:0,kind:0,label:String::new(),
             ble_candidates:Vec::new(),selected_ble:0,ble_scanning:false,known_paths,last_auto_scan:Instant::now(),
             known_percent:"80".into(),byte_candidates:Vec::new(),selected_byte:0,pending:None,status:"Готово".into(),scanning:false,
-            battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new(),taskbar_snapshot,taskbar_actions,exiting:false};
+            battery_rx,battery_tx,ui_rx,ui_tx,monitor_started:HashSet::new(),taskbar_snapshot,taskbar_actions,exiting:false,window_hidden:false};
         for device in app.config.devices.clone(){app.start_device_monitor(device);}app
     }
     fn start_device_monitor(&mut self,device:SavedDevice){
@@ -428,6 +429,7 @@ impl eframe::App for HubApp{
         while let Ok(action)=self.taskbar_actions.try_recv(){
             match action {
                 taskbar_widget::TaskbarAction::OpenSettings=>{
+                    self.window_hidden=false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -435,11 +437,12 @@ impl eframe::App for HubApp{
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) && !self.exiting {
+            self.window_hidden=true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
-        if ctx.input(|input| input.viewport().visible() == Some(false)) {
+        if self.window_hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
         while let Ok(message)=self.ui_rx.try_recv(){match message{
