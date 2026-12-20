@@ -6,8 +6,11 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 
+!define MUI_ICON "assets\\app.ico"
+!define MUI_UNICON "assets\\app.ico"
+
 !define APP_NAME "Hub-your-buttery"
-!define APP_VERSION "0.4.0"
+!define APP_VERSION "0.5.0"
 !define APP_EXE "hub-your-buttery.exe"
 !define INSTALL_DIR "$LOCALAPPDATA\Programs\Hub-your-buttery"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hub-your-buttery"
