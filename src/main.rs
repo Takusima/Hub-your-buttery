@@ -140,12 +140,11 @@ struct AutoBatteryScanReport {
 }
 
 #[derive(Debug, Default)]
-struct ChannelCheckReport {
+struct HidProbeResult {
     input_report_count: usize,
     feature_report_count: usize,
     input_frames: usize,
     feature_reads: usize,
-    layout: ReportLayout,
     battery_percent: Option<u8>,
     battery_field: Option<HidBatteryField>,
 }
@@ -451,7 +450,7 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
     for candidate in candidates {
         let tx = sender.clone();
         thread::spawn(move || {
-            let result = probe_hid_battery(&candidate, Duration::from_millis(1100))
+            let result = probe_hid_candidate(&candidate, Duration::from_millis(1100))
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send((candidate, result));
         });
@@ -464,19 +463,27 @@ fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
             break;
         };
         match result {
-            Ok(Some((field, percent))) => {
-                report.devices.push(make_hid_saved_device(candidate, field, percent));
+            Ok(probe) if probe.battery_percent.is_some() && probe.battery_field.is_some() => {
+                report.devices.push(make_hid_saved_device(
+                    candidate,
+                    probe.battery_field.expect("checked above"),
+                    probe.battery_percent.expect("checked above"),
+                ));
             }
-            Ok(None) => {
+            Ok(probe) => {
                 if is_dexp_gs_crush(&candidate) {
                     report.unsupported.push(format!(
-                        "DEXP GS Crush · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: устройство распознано, но проверенные источники не вернули подтверждённый процент. Не добавлено.",
+                        "DEXP GS Crush · {:04X}:{:04X} · {} · интерфейс {} · Usage {:04X}:{:04X}: Input Reports {} / входящих {}, Feature Reports {} / успешных чтений {}. Формат батареи не подтверждён, устройство не добавлено.",
                         candidate.vendor_id,
                         candidate.product_id,
                         dexp_connection_label(&candidate),
                         candidate.interface_number,
                         candidate.usage_page,
-                        candidate.usage
+                        candidate.usage,
+                        probe.input_report_count,
+                        probe.input_frames,
+                        probe.feature_report_count,
+                        probe.feature_reads,
                     ));
                 }
             }
@@ -907,18 +914,20 @@ fn decode_battery_report_fields(
             .map(|percent| (field.clone(), percent)))
 }
 
-fn probe_hid_battery(
+fn probe_hid_candidate(
     candidate: &HidCandidate,
     timeout: Duration,
-) -> Result<Option<(HidBatteryField, u8)>> {
+) -> Result<HidProbeResult> {
     let api = HidApi::new().context("Не удалось инициализировать HIDAPI")?;
     let path = CString::new(candidate.path.as_bytes()).context("Некорректный HID path")?;
     let device = api.open_path(&path).context("Не удалось открыть HID-интерфейс")?;
     let layout = read_report_layout(&device);
 
-    if layout.battery_fields.is_empty() {
-        return Ok(None);
-    }
+    let mut result = HidProbeResult {
+        input_report_count: layout.input_reports.len(),
+        feature_report_count: layout.feature_reports.len(),
+        ..Default::default()
+    };
 
     let started = Instant::now();
     let mut next_feature_read = Instant::now();
@@ -929,12 +938,16 @@ fn probe_hid_battery(
         if input_available {
             match device.read_timeout(&mut buffer, 100) {
                 Ok(length) if length > 0 => {
-                    if let Some(value) = decode_battery_report_fields(
-                        &layout,
-                        ReportKind::Input,
-                        &buffer[..length],
-                    ) {
-                        return Ok(Some(value));
+                    result.input_frames += 1;
+                    if result.battery_percent.is_none() {
+                        if let Some((field, percent)) = decode_battery_report_fields(
+                            &layout,
+                            ReportKind::Input,
+                            &buffer[..length],
+                        ) {
+                            result.battery_field = Some(field);
+                            result.battery_percent = Some(percent);
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -942,18 +955,25 @@ fn probe_hid_battery(
             }
         }
 
+        // Even when no standard Battery Strength field is declared, inspect
+        // read-only Feature Reports so diagnostics can show whether a vendor
+        // interface responds. Their bytes are not interpreted as percentages.
         if Instant::now() >= next_feature_read {
             for definition in &layout.feature_reports {
                 let mut feature = vec![0u8; definition.payload_length + 1];
                 feature[0] = definition.report_id.unwrap_or(0);
                 if let Ok(length) = device.get_feature_report(&mut feature) {
                     if length > 0 {
-                        if let Some(value) = decode_battery_report_fields(
-                            &layout,
-                            ReportKind::Feature,
-                            &feature[..length],
-                        ) {
-                            return Ok(Some(value));
+                        result.feature_reads += 1;
+                        if result.battery_percent.is_none() {
+                            if let Some((field, percent)) = decode_battery_report_fields(
+                                &layout,
+                                ReportKind::Feature,
+                                &feature[..length],
+                            ) {
+                                result.battery_field = Some(field);
+                                result.battery_percent = Some(percent);
+                            }
                         }
                     }
                 }
@@ -966,7 +986,7 @@ fn probe_hid_battery(
         }
     }
 
-    Ok(None)
+    Ok(result)
 }
 
 fn is_dexp_gs_crush(candidate: &HidCandidate) -> bool {
@@ -978,99 +998,11 @@ fn dexp_connection_label(candidate: &HidCandidate) -> &'static str {
     if candidate.product_id == 0xA011 { "USB" } else { "2,4 ГГц ресивер" }
 }
 
-fn check_hid_channel(candidate: &HidCandidate) -> Result<ChannelCheckReport> {
-    let api = HidApi::new().context("Не удалось инициализировать HIDAPI")?;
-    let path = CString::new(candidate.path.as_bytes()).context("Некорректный HID path")?;
-    let device = api.open_path(&path).context("Не удалось открыть выбранный HID-интерфейс")?;
-    let layout = read_report_layout(&device);
-
-    let mut report = ChannelCheckReport {
-        input_report_count: layout.input_reports.len(),
-        feature_report_count: layout.feature_reports.len(),
-        layout,
-        ..Default::default()
-    };
-
-    let started = Instant::now();
-    let mut next_feature_read = Instant::now();
-    let mut input_available = !report.layout.input_reports.is_empty();
-    let mut buffer = [0u8; REPORT_BUFFER_SIZE];
-
-    while started.elapsed() < Duration::from_secs(5) {
-        if input_available {
-            match device.read_timeout(&mut buffer, 150) {
-                Ok(length) if length > 0 => {
-                    report.input_frames += 1;
-                    if report.battery_percent.is_none() {
-                        if let Some((field, percent)) = decode_battery_report_fields(
-                            &report.layout,
-                            ReportKind::Input,
-                            &buffer[..length],
-                        ) {
-                            report.battery_field = Some(field);
-                            report.battery_percent = Some(percent);
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => input_available = false,
-            }
-        }
-
-        if Instant::now() >= next_feature_read {
-            for definition in &report.layout.feature_reports {
-                let mut feature = vec![0u8; definition.payload_length + 1];
-                feature[0] = definition.report_id.unwrap_or(0);
-                if let Ok(length) = device.get_feature_report(&mut feature) {
-                    if length > 0 {
-                        report.feature_reads += 1;
-                        if report.battery_percent.is_none() {
-                            if let Some((field, percent)) = decode_battery_report_fields(
-                                &report.layout,
-                                ReportKind::Feature,
-                                &feature[..length],
-                            ) {
-                                report.battery_field = Some(field);
-                                report.battery_percent = Some(percent);
-                            }
-                        }
-                    }
-                }
-            }
-            next_feature_read = Instant::now() + Duration::from_millis(250);
-        }
-
-        if !input_available {
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-    Ok(report)
+fn check_hid_channel(candidate: &HidCandidate) -> Result<HidProbeResult> {
+    probe_hid_candidate(candidate, Duration::from_secs(5))
 }
 
 
-fn channel_check_summary(candidate: &HidCandidate, report: &ChannelCheckReport) -> String {
-    let channel = if report.input_frames > 0 {
-        format!("Получено HID Input-отчётов: {}.", report.input_frames)
-    } else if report.feature_reads > 0 {
-        format!("Успешных чтений HID Feature: {}.", report.feature_reads)
-    } else if report.input_report_count + report.feature_report_count > 0 {
-        "Интерфейс найден, но во время проверки не получил данных. Для входящих отчётов пошевели мышью.".to_owned()
-    } else {
-        "Интерфейс открыт, но HID-отчёты не описаны.".to_owned()
-    };
-
-    let battery = match report.battery_percent {
-        Some(percent) => format!("Получено реальное показание заряда: {percent}%."),
-        None if report.layout.battery_fields.is_empty() =>
-            "Стандартное поле Battery Strength не найдено; процент из этих отчётов читать нельзя.".to_owned(),
-        None =>
-            "Поле Battery Strength описано, но в этой проверке не удалось получить числовое значение.".to_owned(),
-    };
-
-    format!("{} · VID:PID {:04X}:{:04X} · интерфейс {}. {} {}",
-        candidate.product_name, candidate.vendor_id, candidate.product_id,
-        candidate.interface_number, channel, battery)
-}
 
 fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sender<BatteryUpdate>) {
     let Some(field) = profile.battery_field.as_ref() else { return; };
