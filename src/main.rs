@@ -245,20 +245,21 @@ impl HubApp{
     }
 }
 impl eframe::App for HubApp{
-    fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
+    fn ui(&mut self, ui_root: &mut egui::Ui, _frame:&mut eframe::Frame){
+        let ctx = ui_root.ctx().clone();
         while let Ok(update)=self.battery_rx.try_recv(){if let Some(d)=self.config.devices.iter_mut().find(|d|d.id==update.id){d.battery=Some(update.percent);d.connected=true;}}
         while let Ok(message)=self.ui_rx.try_recv(){match message{
             UiMessage::Candidates(Ok(list))=>{self.candidates=list;self.selected=0;self.status=format!("Обнаружено интерфейсов: {}",self.candidates.len());}
             UiMessage::Candidates(Err(e))=>self.status=format!("Ошибка поиска: {e}"),
             UiMessage::Scan(result)=>self.finish_scan(result),
         }}
-        egui::TopBottomPanel::top("header").show(ctx,|ui|{
+        egui::TopBottom::top("header").show(ui_root,|ui|{
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new("HUB YOUR BUTTERY").size(23.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("DEVICE MANAGER").small().color(egui::Color32::from_rgb(170,140,220)));});
             });
         });
-        egui::SidePanel::left("sidebar").resizable(false).default_width(190.0).show(ctx,|ui|{
+        egui::SidePanel::left("sidebar").resizable(false).default_width(190.0).show(ui_root,|ui|{
             ui.add_space(12.0);ui.label(egui::RichText::new("УПРАВЛЕНИЕ").small().strong().color(egui::Color32::GRAY));ui.separator();
             ui.label("▣  Устройства");ui.add_space(18.0);
             let mut autostart=self.config.autostart;
@@ -270,7 +271,7 @@ impl eframe::App for HubApp{
             ui.label(if self.scanning{"Идёт сканирование"}else{"Ожидание"});
             ui.add_space(12.0);ui.label(egui::RichText::new("Чтение HID только для чтения").small().color(egui::Color32::GRAY));
         });
-        egui::CentralPanel::default().show(ctx,|ui|{
+        egui::CentralPanel::default().show(ui_root,|ui|{
             ui.heading("Подключённые устройства");
             ui.add_space(8.0);
             ui.horizontal(|ui|{if ui.button("＋ Добавить устройство").clicked(){self.refresh_devices();}if ui.button("↻ Обновить").clicked(){self.refresh_devices();}});
