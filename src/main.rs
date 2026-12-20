@@ -540,7 +540,7 @@ fn primary_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respon
 
 fn section_intro(ui: &mut egui::Ui, title: &str, description: &str) {
     ui.heading(title);
-    ui.label(egui::RichText::new(description).color(ui.visuals().weak_text_color));
+    ui.label(egui::RichText::new(description).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
     ui.add_space(8.0);
 }
 
@@ -560,19 +560,19 @@ impl HubApp {
         ui.horizontal(|ui| {
             ui.group(|ui| {
                 ui.set_min_width(132.0);
-                ui.label(egui::RichText::new("УСТРОЙСТВА").small().color(ui.visuals().weak_text_color));
+                ui.label(egui::RichText::new("УСТРОЙСТВА").small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 ui.heading(device_count.to_string());
                 ui.label("в списке");
             });
             ui.group(|ui| {
                 ui.set_min_width(132.0);
-                ui.label(egui::RichText::new("С ПОКАЗАНИЕМ").small().color(ui.visuals().weak_text_color));
+                ui.label(egui::RichText::new("С ПОКАЗАНИЕМ").small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 ui.heading(reading_count.to_string());
                 ui.label("получают заряд");
             });
             ui.group(|ui| {
                 ui.set_min_width(132.0);
-                ui.label(egui::RichText::new("СРЕДНИЙ ЗАРЯД").small().color(ui.visuals().weak_text_color));
+                ui.label(egui::RichText::new("СРЕДНИЙ ЗАРЯД").small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 ui.heading(average.map(|value| format!("{value}%")).unwrap_or_else(|| "—".to_owned()));
                 ui.label("по доступным данным");
             });
@@ -873,7 +873,7 @@ impl HubApp {
 
         ui.add_space(16.0);
         ui.separator();
-        ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color));
+        ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
@@ -1032,17 +1032,17 @@ impl eframe::App for HubApp {
                 ui.vertical(|ui| {
                     ui.heading("HUB YOUR BATTERY");
                     ui.label(egui::RichText::new("Мониторинг заряда беспроводных устройств")
-                        .small().color(ui.visuals().weak_text_color));
+                        .small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("v0.4.0").small().color(ui.visuals().weak_text_color));
+                    ui.label(egui::RichText::new("v0.4.0").small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
             });
         });
 
         egui::Panel::left("app-navigation").resizable(false).default_size(190.0).show(ui_root, |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("РАЗДЕЛЫ").small().strong().color(ui.visuals().weak_text_color));
+            ui.label(egui::RichText::new("РАЗДЕЛЫ").small().strong().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
             ui.separator();
             ui.selectable_value(&mut self.page, AppPage::Overview, "Обзор");
             ui.selectable_value(&mut self.page, AppPage::Devices, "Устройства");
@@ -1051,7 +1051,7 @@ impl eframe::App for HubApp {
 
             ui.add_space(20.0);
             ui.separator();
-            ui.label(egui::RichText::new("СЕЙЧАС").small().strong().color(ui.visuals().weak_text_color));
+            ui.label(egui::RichText::new("СЕЙЧАС").small().strong().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
             ui.label(format!("Устройств: {}", self.config.devices.len()));
             ui.label(if self.scanning {
                 "Сканирование заряда…"
@@ -1066,10 +1066,10 @@ impl eframe::App for HubApp {
 
         egui::Panel::bottom("app-status").show(ui_root, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color));
+                ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("HID · только чтение").small()
-                        .color(ui.visuals().weak_text_color));
+                        .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
             });
         });
