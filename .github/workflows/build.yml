@@ -2,7 +2,7 @@ name: build-windows
 
 on:
   push:
-    branches: [main]
+    branches: ["main"]
   pull_request:
   workflow_dispatch:
 
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     name: Build Windows executable
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -27,14 +27,28 @@ jobs:
         with:
           components: rustfmt
 
+      - name: Print toolchain
+        run: |
+          rustc --version
+          cargo --version
+
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check project
+        run: cargo check --release
 
       - name: Compile and run tests
         run: cargo test --release
 
       - name: Build executable
         run: cargo build --release
+
+      - name: Verify executable exists
+        run: |
+          if (!(Test-Path "target/release/hub-your-buttery.exe")) {
+            throw "Build finished without target/release/hub-your-buttery.exe"
+          }
 
       - name: Upload executable
         uses: actions/upload-artifact@v4
