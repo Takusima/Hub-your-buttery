@@ -288,6 +288,220 @@ fn scan_windows_batteries() -> Result<Vec<PnpCandidate>> {
         .context("Не удалось прочитать Windows PnP BatteryLevel")
 }
 
+fn read_ble_battery_once(candidate: &BleCandidate) -> Result<Option<u8>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .context("Не удалось запустить BLE runtime")?;
+
+    runtime.block_on(async {
+        use btleplug::api::{Central, Manager as _, Peripheral as _};
+        use btleplug::platform::Manager;
+
+        let manager = Manager::new().await.context("Не удалось инициализировать Bluetooth LE")?;
+        let adapters = manager.adapters().await.context("Не удалось найти Bluetooth-адаптер")?;
+
+        for adapter in adapters {
+            let Ok(peripherals) = adapter.peripherals().await else { continue; };
+            let Some(peripheral) = peripherals.into_iter()
+                .find(|device| device.address().to_string().eq_ignore_ascii_case(&candidate.address))
+            else { continue; };
+
+            let was_connected = peripheral.is_connected().await.unwrap_or(false);
+            if !was_connected && peripheral.connect().await.is_err() {
+                continue;
+            }
+
+            let result = if peripheral.discover_services().await.is_ok() {
+                let characteristic = peripheral.characteristics().into_iter()
+                    .find(|characteristic| characteristic.uuid == BATTERY_LEVEL_UUID);
+                if let Some(characteristic) = characteristic {
+                    peripheral.read(&characteristic).await.ok()
+                        .and_then(|bytes| bytes.first().copied())
+                        .filter(|value| *value <= 100)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if !was_connected {
+                let _ = peripheral.disconnect().await;
+            }
+            return Ok(result);
+        }
+        Ok(None)
+    })
+}
+
+fn guess_device_kind(name: &str) -> DeviceKind {
+    let value = name.to_ascii_lowercase();
+    if value.contains("mouse") || value.contains("mice") || value.contains("crush") {
+        DeviceKind::Mouse
+    } else if value.contains("head") || value.contains("buds") || value.contains("ear")
+        || value.contains("zone") || value.contains("audio") {
+        DeviceKind::Headset
+    } else {
+        DeviceKind::Other
+    }
+}
+
+fn make_pnp_saved_device(candidate: PnpCandidate) -> SavedDevice {
+    let id = format!("pnp-{:016x}", candidate.instance_id.to_lowercase().bytes()
+        .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
+    SavedDevice {
+        id,
+        label: candidate.name.clone(),
+        kind: guess_device_kind(&candidate.name),
+        path: candidate.instance_id,
+        vendor_id: 0,
+        product_id: 0,
+        transport: DeviceTransport::WindowsPnp,
+        battery_field: None,
+        battery: Some(candidate.percent),
+        connected: true,
+        battery_source: Some("Windows PnP · DEVPKEY_Device_BatteryLevel".to_owned()),
+    }
+}
+
+fn make_ble_saved_device(candidate: BleCandidate, percent: u8) -> SavedDevice {
+    SavedDevice {
+        id: format!("ble-{}", candidate.address.replace(':', "")),
+        label: candidate.name.clone(),
+        kind: guess_device_kind(&candidate.name),
+        path: candidate.address,
+        vendor_id: 0,
+        product_id: 0,
+        transport: DeviceTransport::BluetoothLe,
+        battery_field: None,
+        battery: Some(percent),
+        connected: true,
+        battery_source: Some("Bluetooth GATT · 0x180F / 0x2A19".to_owned()),
+    }
+}
+
+fn make_hid_saved_device(
+    candidate: HidCandidate,
+    field: HidBatteryField,
+    percent: u8,
+) -> SavedDevice {
+    let id = format!("{:04x}{:04x}-{:016x}",
+        candidate.vendor_id,
+        candidate.product_id,
+        candidate.path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
+    let name = candidate.product_name.clone();
+    SavedDevice {
+        id,
+        label: name.clone(),
+        kind: guess_device_kind(&name),
+        path: candidate.path,
+        vendor_id: candidate.vendor_id,
+        product_id: candidate.product_id,
+        transport: DeviceTransport::Hid,
+        battery_field: Some(field),
+        battery: Some(percent),
+        connected: true,
+        battery_source: Some("HID Battery Strength".to_owned()),
+    }
+}
+
+fn automatic_battery_scan() -> Result<AutoBatteryScanReport> {
+    let candidates = enumerate_hid_candidates()
+        .context("Не удалось перечислить HID-интерфейсы")?;
+    let mut report = AutoBatteryScanReport {
+        checked_hid_interfaces: candidates.len(),
+        ..Default::default()
+    };
+
+    // Probe each HID collection independently. No arbitrary byte matching,
+    // output reports or vendor writes are used.
+    let (sender, receiver) = mpsc::channel();
+    for candidate in candidates {
+        let tx = sender.clone();
+        thread::spawn(move || {
+            let result = probe_hid_battery(&candidate, Duration::from_millis(1100))
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send((candidate, result));
+        });
+    }
+    drop(sender);
+
+    for _ in 0..report.checked_hid_interfaces {
+        let Ok((candidate, result)) = receiver.recv_timeout(Duration::from_secs(4)) else {
+            report.errors.push("Одна из HID-проверок не завершилась вовремя.".to_owned());
+            break;
+        };
+        match result {
+            Ok(Some((field, percent))) => {
+                report.devices.push(make_hid_saved_device(candidate, field, percent));
+            }
+            Ok(None) => {
+                if is_dexp_gs_crush(&candidate) {
+                    report.unsupported.push(format!(
+                        "DEXP GS Crush · {:04X}:{:04X} · {}: устройство распознано, но проверенные источники не вернули подтверждённый процент. Не добавлено.",
+                        candidate.vendor_id,
+                        candidate.product_id,
+                        dexp_connection_label(&candidate)
+                    ));
+                }
+            }
+            Err(error) => {
+                if is_dexp_gs_crush(&candidate) {
+                    report.unsupported.push(format!(
+                        "DEXP GS Crush · {:04X}:{:04X} · интерфейс {}: {error}",
+                        candidate.vendor_id, candidate.product_id, candidate.interface_number
+                    ));
+                }
+            }
+        }
+    }
+
+    // Windows battery properties are accepted only for an attached USB or
+    // Bluetooth device instance, never for the host ACPI battery.
+    match scan_windows_batteries() {
+        Ok(devices) => {
+            for candidate in devices {
+                let id = candidate.instance_id.to_ascii_uppercase();
+                let external_device = (id.contains("VID_") && id.contains("PID_"))
+                    || id.starts_with("BTH");
+                if external_device {
+                    report.devices.push(make_pnp_saved_device(candidate));
+                }
+            }
+        }
+        Err(error) => report.errors.push(format!("Windows BatteryLevel: {error:#}")),
+    }
+
+    // BLE devices are only accepted when a one-shot read of the standard
+    // Battery Level characteristic produced a valid percentage.
+    match scan_ble_candidates() {
+        Ok(devices) => {
+            for candidate in devices {
+                match read_ble_battery_once(&candidate) {
+                    Ok(Some(percent)) => {
+                        report.devices.push(make_ble_saved_device(candidate, percent));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        log_event("WARN", &format!("BLE battery probe failed: {error:#}"));
+                    }
+                }
+            }
+        }
+        Err(error) => report.errors.push(format!("Bluetooth LE: {error:#}")),
+    }
+
+    // Collapse duplicate profiles for the same transport and physical identity.
+    let mut seen = HashSet::new();
+    report.devices.retain(|device| {
+        let key = format!("{:?}:{}", device.transport, device.path.to_ascii_lowercase());
+        seen.insert(key)
+    });
+
+    Ok(report)
+}
+
 fn start_pnp_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<()> {
     thread::Builder::new()
         .name(format!("pnp-battery-{}", profile.id))
@@ -1190,7 +1404,7 @@ impl HubApp {
     }
 
     fn add_checked_hid_device(&mut self) {
-        let Some((candidate, battery_field)) = self.pending_hid.clone() else {
+        let Some((candidate, battery_field, battery_percent)) = self.pending_hid.clone() else {
             self.status = "Сначала проверь HID-интерфейс и найди Battery Strength.".to_owned();
             return;
         };
@@ -1210,7 +1424,7 @@ impl HubApp {
             product_id: candidate.product_id,
             transport: DeviceTransport::Hid,
             battery_field: Some(battery_field),
-            battery: None,
+            battery: Some(battery_percent),
             connected: true,
             battery_source: Some("HID Battery Strength".to_owned()),
         };
@@ -1769,12 +1983,12 @@ impl eframe::App for HubApp {
                         Ok((candidate, report)) => {
                             let summary = channel_check_summary(&candidate, &report);
                             self.channel_check_result = Some(summary.clone());
-                            if let Some(field) = report.layout.battery_fields.first().cloned() {
-                                self.pending_hid = Some((candidate, field));
-                                self.status = "Проверка завершена: стандартное поле заряда найдено.".to_owned();
+                            if let (Some(field), Some(percent)) = (report.battery_field.clone(), report.battery_percent) {
+                                self.pending_hid = Some((candidate, field, percent));
+                                self.status = format!("Получен настоящий заряд: {percent}%. Можно добавить устройство.");
                             } else {
                                 self.pending_hid = None;
-                                self.status = "Канал отвечает, но стандартное поле заряда не найдено.".to_owned();
+                                self.status = "Устройство обнаружено, но живое значение заряда не получено. Оно не будет сохранено.".to_owned();
                             }
                         }
                         Err(error) => {
