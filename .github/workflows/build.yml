@@ -3,11 +3,12 @@ name: build-windows
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-windows-${{ github.ref }}
@@ -45,22 +46,43 @@ jobs:
         run: cargo build --release
 
       - name: Verify executable exists
+        shell: pwsh
         run: |
           if (!(Test-Path "target/release/hub-your-buttery.exe")) {
             throw "Build finished without target/release/hub-your-buttery.exe"
           }
 
+      - name: Decode icon for the installer
+        shell: pwsh
+        run: |
+          $encoded = (Get-Content "assets/app.ico.b64" -Raw).Trim()
+          [IO.File]::WriteAllBytes("assets/app.ico", [Convert]::FromBase64String($encoded))
+          if (!(Test-Path "assets/app.ico")) { throw "Application icon was not generated" }
+
       - name: Install NSIS
         uses: nsis-dev/setup-nsis@v1
 
-      - name: Build installer
+      - name: Build installer and portable package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist/portable | Out-Null
+          Copy-Item "target/release/hub-your-buttery.exe" "dist/portable/hub-your-buttery.exe"
+          Compress-Archive -Path "dist/portable/*" -DestinationPath "dist/Hub-your-buttery-Portable.zip" -Force
           makensis /NOCD installer/hub-your-buttery.nsi
           if (!(Test-Path "dist/Hub-your-buttery-Setup.exe")) {
             throw "NSIS did not produce the installer"
           }
+          $assets = @(
+            "target/release/hub-your-buttery.exe",
+            "dist/Hub-your-buttery-Setup.exe",
+            "dist/Hub-your-buttery-Portable.zip"
+          )
+          $lines = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
+            "$hash  $([IO.Path]::GetFileName($asset))"
+          }
+          $lines | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
 
       - name: Smoke-test silent install and uninstall
         shell: pwsh
@@ -79,12 +101,25 @@ jobs:
           $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hub-your-buttery"
           if (Test-Path $uninstallKey) { throw "Uninstaller left the Apps registry entry behind" }
 
-      - name: Upload installer and executable
+      - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: hub-your-buttery-windows
           path: |
             target/release/hub-your-buttery.exe
             dist/Hub-your-buttery-Setup.exe
+            dist/Hub-your-buttery-Portable.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/hub-your-buttery.exe
+            dist/Hub-your-buttery-Setup.exe
+            dist/Hub-your-buttery-Portable.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
