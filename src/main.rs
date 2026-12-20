@@ -88,6 +88,12 @@ struct ReportLayout {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct HidStatusCheck {
+    byte_offset: usize,
+    allowed_values: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct HidBatteryField {
     kind: ReportKind,
     report_id: Option<u8>,
@@ -98,8 +104,9 @@ struct HidBatteryField {
     logical_maximum: i32,
     #[serde(default)]
     signature: Option<Vec<u8>>,
+    #[serde(default)]
+    status_check: Option<HidStatusCheck>,
 }
-
 #[derive(Debug, Clone)]
 struct BatteryUpdate {
     id: String,
@@ -388,12 +395,16 @@ fn make_hid_saved_device(
         candidate.product_id,
         candidate.path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
     let name = candidate.product_name.clone();
-    let source = if field.signature.is_some() {
+    let dexp_protocol = field.status_check.is_some();
+    let source = if dexp_protocol {
+        "DEXP GS Crush · vendor HID report 0x4811"
+    } else if field.signature.is_some() {
         "Xenta-compatible battery frame · 03 55 40 01"
     } else {
         "HID Battery Strength"
     };
-    let kind = if field.signature.is_some() { DeviceKind::Mouse } else { guess_device_kind(&name) };
+    let name = if dexp_protocol { "DEXP GS Crush".to_owned() } else { name };
+    let kind = if dexp_protocol || field.signature.is_some() { DeviceKind::Mouse } else { guess_device_kind(&name) };
     SavedDevice {
         id,
         label: name.clone(),
@@ -818,6 +829,7 @@ fn parse_report_descriptor(bytes: &[u8]) -> ReportLayout {
                                 logical_minimum: global.logical_minimum,
                                 logical_maximum: global.logical_maximum,
                                 signature: None,
+                                status_check: None,
                             });
                         }
                     }
@@ -885,6 +897,12 @@ fn decode_battery_payload(field: &HidBatteryField, payload: &[u8]) -> Option<u8>
     {
         return None;
     }
+    if let Some(check) = &field.status_check {
+        let status = *payload.get(check.byte_offset)?;
+        if !check.allowed_values.contains(&status) {
+            return None;
+        }
+    }
     let raw = extract_bits(payload, field.bit_offset, field.bit_size)? as i32;
     if raw < field.logical_minimum || raw > field.logical_maximum {
         return None;
@@ -944,7 +962,50 @@ fn xenta_battery_field() -> HidBatteryField {
         logical_minimum: 0,
         logical_maximum: 100,
         signature: Some(vec![0x55, 0x40, 0x01]),
+        status_check: None,
     }
+}
+
+fn is_dexp_gs_crush_receiver(candidate: &HidCandidate) -> bool {
+    candidate.vendor_id == 0x1D57
+        && candidate.product_id == 0xA001
+        && candidate.usage_page == 0xFF01
+        && candidate.usage == 0x0001
+}
+
+fn dexp_gs_crush_battery_field() -> HidBatteryField {
+    HidBatteryField {
+        kind: ReportKind::Input,
+        report_id: Some(0x11),
+        report_length: 4,
+        bit_offset: 24,
+        bit_size: 8,
+        logical_minimum: 0,
+        logical_maximum: 100,
+        signature: Some(vec![0x11, 0x48]),
+        // The vendor report carries a state byte before the percentage.
+        // The official utility handles states 2 and 3 as battery states.
+        status_check: Some(HidStatusCheck {
+            byte_offset: 2,
+            allowed_values: vec![0x02, 0x03],
+        }),
+    }
+}
+
+fn decode_dexp_gs_crush_battery_report(
+    candidate: &HidCandidate,
+    layout: &ReportLayout,
+    report: &[u8],
+) -> Option<(HidBatteryField, u8)> {
+    if !is_dexp_gs_crush_receiver(candidate)
+        || !layout.has_report_ids
+        || !layout.input_reports.iter().any(|item| item.report_id == Some(0x11))
+    {
+        return None;
+    }
+
+    let field = dexp_gs_crush_battery_field();
+    decode_hid_battery_report(&field, true, report).map(|percent| (field, percent))
 }
 
 fn format_hid_sample(bytes: &[u8]) -> String {
@@ -996,6 +1057,17 @@ fn probe_hid_candidate(
                                 result.battery_field = Some(xenta_battery_field());
                                 result.battery_percent = Some(percent);
                             }
+                        }
+                    }
+
+                    if result.battery_percent.is_none() {
+                        if let Some((field, percent)) = decode_dexp_gs_crush_battery_report(
+                            candidate,
+                            &layout,
+                            &buffer[..length],
+                        ) {
+                            result.battery_field = Some(field);
+                            result.battery_percent = Some(percent);
                         }
                     }
 
@@ -1055,17 +1127,17 @@ fn probe_hid_candidate(
 fn is_dexp_gs_crush(candidate: &HidCandidate) -> bool {
     let product = candidate.product_name.to_ascii_lowercase();
     let manufacturer = candidate.manufacturer.to_ascii_lowercase();
-    (candidate.vendor_id == 0x1D57 && candidate.product_id == 0xA011)
+    (candidate.vendor_id == 0x1D57 && matches!(candidate.product_id, 0xA001 | 0xA011))
         || product.contains("dgs-crush")
         || product.contains("dgs crush")
         || (manufacturer.contains("dexp") && product.contains("crush"))
 }
 
 fn dexp_connection_label(candidate: &HidCandidate) -> &'static str {
-    if candidate.vendor_id == 0x1D57 && candidate.product_id == 0xA011 {
-        "USB Type-C"
-    } else {
-        "режим не определён по VID/PID"
+    match (candidate.vendor_id, candidate.product_id) {
+        (0x1D57, 0xA001) => "Ресивер 2,4 ГГц",
+        (0x1D57, 0xA011) => "USB Type-C",
+        _ => "Режим подключения не определён",
     }
 }
 
@@ -1088,7 +1160,7 @@ fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sende
                 buffer[0] = field.report_id.unwrap_or(0);
                 match handle.get_feature_report(&mut buffer) {
                     Ok(length) if length > 1 && length <= buffer.len() => {
-                        decode_battery_payload(field, &buffer[1..length])
+                        decode_hid_battery_report(field, field.report_id.is_some(), &buffer[..length])
                     }
                     Ok(_) => None,
                     Err(_) => return,
@@ -1101,7 +1173,9 @@ fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sende
                 let _ = sender.send(BatteryUpdate {
                     id: profile.id.clone(),
                     percent: Some(value),
-                    source: "USB / 2,4 ГГц HID · Battery Strength".to_owned(),
+                    source: profile.battery_source.clone().unwrap_or_else(|| {
+                        "USB / 2,4 ГГц HID · подтверждённое поле батареи".to_owned()
+                    }),
                     connected: true,
                 });
                 log_event("INFO", &format!("HID battery update {:04X}:{:04X}: {value}%", profile.vendor_id, profile.product_id));
@@ -1327,39 +1401,444 @@ impl HubApp {
 fn apply_ui_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.window_fill = egui::Color32::from_rgb(18, 18, 27);
-    style.visuals.panel_fill = egui::Color32::from_rgb(22, 21, 32);
-    style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(31, 30, 43);
-    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(43, 41, 58);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(66, 54, 91);
-    style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(91, 67, 126);
-    style.visuals.selection.bg_fill = egui::Color32::from_rgb(103, 75, 145);
-    style.visuals.override_text_color = Some(egui::Color32::from_rgb(235, 233, 243));
-    style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-    style.spacing.button_padding = egui::vec2(12.0, 7.0);
-    style.text_styles.insert(egui::TextStyle::Heading,
-        egui::FontId::new(22.0, egui::FontFamily::Proportional));
-    style.text_styles.insert(egui::TextStyle::Body,
-        egui::FontId::new(15.0, egui::FontFamily::Proportional));
-    style.text_styles.insert(egui::TextStyle::Button,
-        egui::FontId::new(14.0, egui::FontFamily::Proportional));
-    style.text_styles.insert(egui::TextStyle::Small,
-        egui::FontId::new(12.0, egui::FontFamily::Proportional));
+    style.visuals.window_fill = egui::Color32::from_rgb(18, 17, 27);
+    style.visuals.panel_fill = egui::Color32::from_rgb(22, 21, 33);
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(14, 13, 21);
+    style.visuals.faint_bg_color = egui::Color32::from_rgb(29, 27, 41);
+    style.visuals.code_bg_color = egui::Color32::from_rgb(16, 15, 24);
+    style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 28, 43);
+    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(41, 38, 57);
+    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(58, 48, 80);
+    style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(79, 58, 112);
+    style.visuals.selection.bg_fill = egui::Color32::from_rgb(94, 68, 133);
+    style.visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(194, 167, 239));
+    style.visuals.override_text_color = Some(egui::Color32::from_rgb(238, 235, 246));
+    style.spacing.item_spacing = egui::vec2(12.0, 11.0);
+    style.spacing.button_padding = egui::vec2(15.0, 9.0);
+    style.spacing.indent = 18.0;
+    style.animation_time = 0.16;
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(23.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(15.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(14.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+    );
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 fn primary_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let selection = ui.visuals().selection;
     let button = egui::Button::new(
-        egui::RichText::new(label).color(selection.stroke.color)
-    ).fill(selection.bg_fill);
+        egui::RichText::new(label).color(selection.stroke.color).strong(),
+    )
+    .fill(selection.bg_fill);
     ui.add_enabled(enabled, button)
 }
 
 fn section_intro(ui: &mut egui::Ui, title: &str, description: &str) {
+    ui.add_space(4.0);
     ui.heading(title);
-    ui.label(egui::RichText::new(description).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
-    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(description)
+            .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())),
+    );
+    ui.add_space(12.0);
+}
+
+fn device_kind_label(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Mouse => "Мышь",
+        DeviceKind::Headset => "Гарнитура",
+        DeviceKind::Other => "Устройство",
+    }
+}
+
+fn transport_label(transport: DeviceTransport) -> &'static str {
+    match transport {
+        DeviceTransport::Hid => "USB / 2,4 ГГц",
+        DeviceTransport::BluetoothLe => "Bluetooth LE",
+        DeviceTransport::WindowsPnp => "Windows Battery API",
+    }
+}
+
+fn battery_state_label(percent: Option<u8>, connected: bool) -> &'static str {
+    match (percent, connected) {
+        (Some(_), true) => "Заряд получен · мониторинг активен",
+        (Some(_), false) => "Последнее показание · устройство отключено",
+        (None, true) => "Подключено · заряд пока не предоставлен",
+        (None, false) => "Нет соединения или данных",
+    }
+}
+
+fn show_battery_value(ui: &mut egui::Ui, percent: Option<u8>) {
+    match percent {
+        Some(value) => {
+            let color = if value <= 20 {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().selection.stroke.color
+            };
+            ui.label(egui::RichText::new(format!("{value}%")).size(28.0).strong().color(color));
+            ui.add(
+                egui::ProgressBar::new(value as f32 / 100.0)
+                    .desired_width(142.0)
+                    .desired_height(9.0)
+                    .show_percentage(),
+            );
+        }
+        None => {
+            ui.label(egui::RichText::new("—").size(28.0).strong()
+                .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+            ui.label("Нет показания");
+        }
+    }
+}
+
+impl HubApp {
+    fn show_overview(&mut self, ui: &mut egui::Ui) {
+        section_intro(ui, "Обзор", "Уровень заряда и состояние подключённых устройств.");
+
+        let device_count = self.config.devices.len();
+        let reading_count = self.config.devices.iter().filter(|device| device.battery.is_some()).count();
+        let connected_count = self.config.devices.iter().filter(|device| device.connected).count();
+
+        ui.horizontal_wrapped(|ui| {
+            for (label, value, hint) in [
+                ("УСТРОЙСТВА", device_count.to_string(), "в списке"),
+                ("С ЗАРЯДОМ", reading_count.to_string(), "получают показания"),
+                ("ПОДКЛЮЧЕНО", connected_count.to_string(), "сейчас"),
+            ] {
+                ui.group(|ui| {
+                    ui.set_min_width(138.0);
+                    ui.label(egui::RichText::new(label).small().strong()
+                        .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.label(egui::RichText::new(value).size(27.0).strong());
+                    ui.label(egui::RichText::new(hint).small()
+                        .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                });
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("МОНИТОРИНГ БАТАРЕИ").small().strong()
+                        .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.heading(if self.auto_scanning { "Идёт поиск устройств" } else if device_count > 0 {
+                        "Мониторинг готов"
+                    } else {
+                        "Подключи первое устройство"
+                    });
+                    ui.label(if self.auto_scanning {
+                        "Проверяю доступные интерфейсы и ищу подтверждённые показатели заряда."
+                    } else if device_count > 0 {
+                        "Сохранённые устройства проверяются автоматически в фоновом режиме."
+                    } else {
+                        "Автоматически найду мыши и гарнитуры, которые сообщают реальный процент."
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.auto_scanning {
+                        ui.spinner();
+                    }
+                    if primary_action(
+                        ui,
+                        if device_count == 0 { "Найти устройства" } else { "Добавить устройство" },
+                        !self.auto_scanning,
+                    ).clicked() {
+                        self.page = AppPage::Connect;
+                        self.start_auto_battery_scan();
+                    }
+                });
+            });
+        });
+
+        if self.config.devices.is_empty() {
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.strong("Пока нет сохранённых устройств");
+                ui.label("Заряд не будет придуман: устройство появится здесь только после успешного чтения процента из его протокола.");
+                ui.label("Для DEXP GS Crush подключи комплектный ресивер 2,4 ГГц.");
+            });
+        } else {
+            ui.add_space(8.0);
+            ui.heading("Ваши устройства");
+            let devices = self.config.devices.clone();
+            for device in devices {
+                ui.push_id(&device.id, |ui| {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.strong(&device.label);
+                                ui.label(format!("{} · {}", device_kind_label(device.kind), transport_label(device.transport)));
+                                ui.label(battery_state_label(device.battery, device.connected));
+                                ui.label(egui::RichText::new(device.battery_source.as_deref().unwrap_or("Источник ещё не определён"))
+                                    .small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                show_battery_value(ui, device.battery);
+                            });
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    fn show_devices(&mut self, ui: &mut egui::Ui) {
+        section_intro(ui, "Устройства", "Сохранённые профили, источник процента и состояние соединения.");
+
+        if self.config.devices.is_empty() {
+            ui.group(|ui| {
+                ui.heading("Список пуст");
+                ui.label("Добавь устройство через автоматическую проверку. Пустые профили не создаются.");
+                if primary_action(ui, "Найти устройства", true).clicked() {
+                    self.page = AppPage::Connect;
+                    self.start_auto_battery_scan();
+                }
+            });
+        } else {
+            let devices = self.config.devices.clone();
+            for device in devices {
+                ui.push_id(&device.id, |ui| {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.heading(&device.label);
+                                ui.label(format!("{} · {}", device_kind_label(device.kind), transport_label(device.transport)));
+                                ui.label(battery_state_label(device.battery, device.connected));
+                                if device.transport == DeviceTransport::Hid {
+                                    ui.label(format!("VID {:04X} · PID {:04X}", device.vendor_id, device.product_id));
+                                }
+                                ui.label(egui::RichText::new(device.battery_source.as_deref().unwrap_or("Источник не определён"))
+                                    .small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                show_battery_value(ui, device.battery);
+                            });
+                        });
+                        ui.separator();
+                        if ui.button("Удалить из списка").clicked() {
+                            self.pending_remove = Some(device.id.clone());
+                        }
+                    });
+                });
+            }
+        }
+
+        let mut confirm = false;
+        let mut cancel = false;
+        if let Some(id) = self.pending_remove.clone() {
+            let name = self.config.devices.iter().find(|device| device.id == id)
+                .map(|device| device.label.clone()).unwrap_or_else(|| "устройство".to_owned());
+            egui::Window::new("Удаление устройства")
+                .id(egui::Id::new("remove-device-confirm"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!("Убрать «{name}» из списка?"));
+                    ui.label("Мониторинг этого профиля будет остановлен после удаления.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить устройство").clicked() { confirm = true; }
+                        if ui.button("Отмена").clicked() { cancel = true; }
+                    });
+                });
+        }
+        if confirm {
+            if let Some(id) = self.pending_remove.take() {
+                self.config.devices.retain(|device| device.id != id);
+                self.monitor_started.remove(&id);
+                self.save();
+            }
+        } else if cancel {
+            self.pending_remove = None;
+        }
+    }
+
+    fn show_connect(&mut self, ui: &mut egui::Ui) {
+        section_intro(
+            ui,
+            "Подключение",
+            "Автоматически ищем устройства и принимаем только проверенный процент 0–100.",
+        );
+
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("АВТОМАТИЧЕСКИЙ МАСТЕР").small().strong()
+                        .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.heading(if self.auto_scanning { "Проверка устройств…" } else { "Найти заряд устройств" });
+                    ui.label("Проверяются HID, Bluetooth LE и свойства батареи Windows.");
+                    ui.label("Пошевели мышью во время поиска, чтобы ресивер передал входящие отчёты.");
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.auto_scanning {
+                        ui.spinner();
+                    }
+                    if primary_action(ui, "Начать поиск", !self.auto_scanning).clicked() {
+                        self.start_auto_battery_scan();
+                    }
+                });
+            });
+            if self.auto_scanning {
+                ui.add_space(4.0);
+                ui.add(egui::ProgressBar::new(0.55).animate(true).desired_width(ui.available_width()));
+                ui.label("Идёт чтение интерфейсов. Это может занять несколько секунд.");
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("DEXP GS Crush");
+            ui.label("Для чтения уровня заряда используй комплектный ресивер 2,4 ГГц.");
+            ui.label("Официальная утилита ищет VID:PID 1D57:A001 и HID Usage Page / Usage FF01:01.");
+            ui.label("При подключении только по USB Type-C (1D57:A011) фирменный батарейный отчёт не ожидается.");
+        });
+
+        if let Some(report) = &self.auto_scan_report {
+            ui.add_space(8.0);
+            ui.heading("Результат проверки");
+            ui.horizontal_wrapped(|ui| {
+                for (title, value, caption) in [
+                    ("HID", report.checked_hid_interfaces.to_string(), "интерфейсов проверено"),
+                    ("ЗАРЯД", report.devices.len().to_string(), "подтверждённых источников"),
+                    ("НЕТ ДАННЫХ", report.unsupported.len().to_string(), "найдено без процента"),
+                ] {
+                    ui.group(|ui| {
+                        ui.set_min_width(120.0);
+                        ui.label(egui::RichText::new(title).small().strong()
+                            .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                        ui.label(egui::RichText::new(value).size(24.0).strong());
+                        ui.label(egui::RichText::new(caption).small());
+                    });
+                }
+            });
+
+            if !report.devices.is_empty() {
+                ui.add_space(6.0);
+                ui.heading("Устройства с подтверждённым зарядом");
+                for device in &report.devices {
+                    ui.push_id(&device.id, |ui| {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong(&device.label);
+                                    ui.label(device.battery_source.as_deref().unwrap_or("Подтверждённый источник"));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    show_battery_value(ui, device.battery);
+                                });
+                            });
+                        });
+                    });
+                }
+            }
+            if !report.unsupported.is_empty() {
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(format!("Найдено без подтверждённого процента ({})", report.unsupported.len()))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for message in &report.unsupported {
+                            ui.group(|ui| { ui.label(message); });
+                        }
+                    });
+            }
+            if !report.errors.is_empty() {
+                egui::CollapsingHeader::new(format!("Предупреждения ({})", report.errors.len()))
+                    .show(ui, |ui| {
+                        for error in &report.errors {
+                            ui.label(egui::RichText::new(error).color(ui.visuals().warn_fg_color));
+                        }
+                    });
+            }
+        } else {
+            ui.add_space(8.0);
+            ui.label("Результат последней проверки появится здесь. Если процент не найден, устройство не попадёт в список мониторинга.");
+        }
+    }
+
+    fn show_settings(&mut self, ui: &mut egui::Ui) {
+        section_intro(ui, "Настройки", "Запуск, уведомления и обслуживание приложения.");
+
+        ui.group(|ui| {
+            ui.heading("Запуск Windows");
+            let mut autostart = self.config.autostart;
+            if ui.checkbox(&mut autostart, "Запускать приложение вместе с Windows").changed() {
+                match set_autostart(autostart) {
+                    Ok(()) => {
+                        self.config.autostart = autostart;
+                        self.save();
+                        self.status = if autostart { "Автозапуск включён.".into() } else { "Автозапуск выключен.".into() };
+                    }
+                    Err(error) => {
+                        self.status = format!("Не удалось изменить автозапуск: {error:#}");
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Уведомления");
+            if ui.checkbox(&mut self.config.sound_enabled, "Звук при обнаружении устройства").changed() {
+                self.save();
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Выбрать WAV-файл…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Аудио WAV", &["wav"]).pick_file() {
+                        self.config.sound_path = Some(path.to_string_lossy().to_string());
+                        self.save();
+                        self.status = "Пользовательский звук выбран.".into();
+                    }
+                }
+                if ui.button("Проверить звук").clicked() {
+                    play_notification_sound(self.config.sound_path.as_deref());
+                }
+                if ui.button("Системный звук").clicked() {
+                    self.config.sound_path = None;
+                    self.save();
+                    self.status = "Используется системный звук Windows.".into();
+                }
+            });
+            ui.label(self.config.sound_path.as_deref().unwrap_or("Используется системный звук Windows."));
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Журнал и диагностика");
+            ui.label("Отчёт не содержит серийных номеров, Bluetooth-адресов или полных HID-путей.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Открыть журнал").clicked() {
+                    match open_log_file() {
+                        Ok(()) => self.status = "Журнал открыт.".to_owned(),
+                        Err(error) => self.status = format!("Не удалось открыть журнал: {error:#}"),
+                    }
+                }
+                if ui.button("Экспортировать отчёт…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("hub-your-buttery-diagnostics.txt")
+                        .save_file()
+                    {
+                        match fs::write(&path, diagnostics_report(&self.config, self.auto_scan_report.as_ref())) {
+                            Ok(()) => self.status = format!("Отчёт сохранён: {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                            Err(error) => self.status = format!("Не удалось сохранить отчёт: {error}"),
+                        }
+                    }
+                }
+            });
+        });
+    }
 }
 
 impl HubApp {
@@ -1713,7 +2192,7 @@ impl eframe::App for HubApp {
                 device.connected = update.connected;
                 device.battery_source = Some(update.source.clone());
                 if changed {
-                    let level = update.percent.map(|value| format!("{value}%")).unwrap_or_else(|| "no data".to_owned());
+                    let level = update.percent.map(|value| format!("{value}%")).unwrap_or_else(|| "нет данных".to_owned());
                     log_event("INFO", &format!("Battery state changed for {}: {level}; connected={}", device.label, update.connected));
                 }
             }
@@ -1754,61 +2233,77 @@ impl eframe::App for HubApp {
             }
         }
 
-
         egui::Panel::top("app-header").show(ui_root, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("HB").size(20.0).strong()
-                    .color(egui::Color32::from_rgb(190, 157, 241)));
+                ui.label(
+                    egui::RichText::new("HB")
+                        .size(22.0)
+                        .strong()
+                        .color(ui.visuals().selection.stroke.color),
+                );
                 ui.vertical(|ui| {
                     ui.heading("HUB YOUR BATTERY");
-                    ui.label(egui::RichText::new("Мониторинг заряда беспроводных устройств")
-                        .small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.label(
+                        egui::RichText::new("Мониторинг заряда беспроводных устройств")
+                            .small()
+                            .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())),
+                    );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("v{APP_VERSION}")).small().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.label(egui::RichText::new(format!("v{APP_VERSION}")).small()
+                        .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                    ui.label(if self.auto_scanning { "● Выполняется поиск" } else { "● Мониторинг" });
                 });
             });
         });
 
-        egui::Panel::left("app-navigation").resizable(false).default_size(190.0).show(ui_root, |ui| {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("РАЗДЕЛЫ").small().strong().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
-            ui.separator();
-            ui.selectable_value(&mut self.page, AppPage::Overview, "Обзор");
-            ui.selectable_value(&mut self.page, AppPage::Devices, "Устройства");
-            ui.selectable_value(&mut self.page, AppPage::Connect, "Подключение");
-            ui.selectable_value(&mut self.page, AppPage::Settings, "Настройки");
+        egui::Panel::left("app-navigation")
+            .resizable(false)
+            .default_size(210.0)
+            .show(ui_root, |ui| {
+                ui.set_min_width(190.0);
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("РАЗДЕЛЫ").small().strong()
+                    .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                ui.separator();
+                ui.add_space(4.0);
+                ui.selectable_value(&mut self.page, AppPage::Overview, "◈  Обзор");
+                ui.selectable_value(&mut self.page, AppPage::Devices, "▣  Устройства");
+                ui.selectable_value(&mut self.page, AppPage::Connect, "⌁  Подключение");
+                ui.selectable_value(&mut self.page, AppPage::Settings, "⚙  Настройки");
 
-            ui.add_space(20.0);
-            ui.separator();
-            ui.label(egui::RichText::new("СЕЙЧАС").small().strong().color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
-            ui.label(format!("Устройств: {}", self.config.devices.len()));
-            ui.label(if self.auto_scanning {
-                "Автоматический поиск батареи…"
-            } else {
-                "Ожидание"
+                ui.add_space(20.0);
+                ui.separator();
+                ui.label(egui::RichText::new("СЕЙЧАС").small().strong()
+                    .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                ui.label(format!("В списке: {}", self.config.devices.len()));
+                ui.label(format!("С показанием: {}", self.config.devices.iter().filter(|device| device.battery.is_some()).count()));
+                ui.label(if self.auto_scanning { "Идёт автоматическая проверка" } else { "Фоновый мониторинг" });
             });
-        });
 
         egui::Panel::bottom("app-status").show(ui_root, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status).color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
+                ui.label(egui::RichText::new(&self.status)
+                    .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("HID / Bluetooth · чтение").small()
+                    ui.label(egui::RichText::new("Процент только из подтверждённого источника")
+                        .small()
                         .color(ui.visuals().weak_text_color.unwrap_or(ui.visuals().text_color())));
                 });
             });
         });
 
         egui::CentralPanel::default().show(ui_root, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                match self.page {
-                    AppPage::Overview => self.show_overview(ui),
-                    AppPage::Devices => self.show_devices(ui),
-                    AppPage::Connect => self.show_connect(ui),
-                    AppPage::Settings => self.show_settings(ui),
-                }
-            });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match self.page {
+                        AppPage::Overview => self.show_overview(ui),
+                        AppPage::Devices => self.show_devices(ui),
+                        AppPage::Connect => self.show_connect(ui),
+                        AppPage::Settings => self.show_settings(ui),
+                    }
+                });
         });
 
         if let Ok(mut snapshot) = self.taskbar_snapshot.lock() {
@@ -1958,6 +2453,60 @@ mod tests {
     }
 
     #[test]
+    fn dexp_receiver_is_restricted_to_the_official_hid_collection() {
+        let candidate = HidCandidate {
+            path: "hid#receiver".to_owned(),
+            product_name: "2.4G Receiver".to_owned(),
+            manufacturer: "Unknown".to_owned(),
+            vendor_id: 0x1D57,
+            product_id: 0xA001,
+            interface_number: 1,
+            usage_page: 0xFF01,
+            usage: 0x0001,
+        };
+        let wrong_usage = HidCandidate { usage: 0x0002, ..candidate.clone() };
+        let wrong_pid = HidCandidate { product_id: 0xA011, ..candidate.clone() };
+        assert!(is_dexp_gs_crush_receiver(&candidate));
+        assert!(!is_dexp_gs_crush_receiver(&wrong_usage));
+        assert!(!is_dexp_gs_crush_receiver(&wrong_pid));
+    }
+
+    #[test]
+    fn dexp_battery_frame_requires_report_header_state_and_valid_percent() {
+        let candidate = HidCandidate {
+            path: "hid#receiver".to_owned(),
+            product_name: "2.4G Receiver".to_owned(),
+            manufacturer: "Unknown".to_owned(),
+            vendor_id: 0x1D57,
+            product_id: 0xA001,
+            interface_number: 1,
+            usage_page: 0xFF01,
+            usage: 0x0001,
+        };
+        let layout = ReportLayout {
+            has_report_ids: true,
+            input_reports: vec![ReportDefinition { report_id: Some(0x11), payload_length: 4 }],
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &layout, &[0x11, 0x11, 0x48, 0x02, 73])
+                .map(|(_, value)| value),
+            Some(73)
+        );
+        assert_eq!(
+            decode_dexp_gs_crush_battery_report(&candidate, &layout, &[0x11, 0x11, 0x48, 0x03, 0])
+                .map(|(_, value)| value),
+            Some(0)
+        );
+        assert_eq!(decode_dexp_gs_crush_battery_report(
+            &candidate, &layout, &[0x11, 0x11, 0x48, 0x01, 73]), None);
+        assert_eq!(decode_dexp_gs_crush_battery_report(
+            &candidate, &layout, &[0x11, 0x11, 0x49, 0x02, 73]), None);
+        assert_eq!(decode_dexp_gs_crush_battery_report(
+            &candidate, &layout, &[0x11, 0x11, 0x48, 0x02, 101]), None);
+    }
+
+    #[test]
     fn xenta_battery_parser_requires_the_entire_known_frame() {
         assert_eq!(decode_xenta_battery_frame(&[0x03, 0x55, 0x40, 0x01, 0x50]), Some(80));
         assert_eq!(decode_xenta_battery_frame(&[0x03, 0x55, 0x40, 0x02, 0x50]), None);
@@ -1983,6 +2532,7 @@ mod tests {
             logical_minimum: 0,
             logical_maximum: 100,
             signature: None,
+            status_check: None,
         };
         assert_eq!(decode_battery_payload(&field, &[73]), Some(73));
         assert_eq!(decode_battery_payload(&field, &[101]), None);
