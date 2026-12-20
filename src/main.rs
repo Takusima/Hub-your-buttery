@@ -118,18 +118,10 @@ struct BleCandidate { address: String, name: String }
 
 #[derive(Debug)]
 enum UiMessage {
-    Candidates(Result<Vec<HidCandidate>, String>),
-    AutoDetected(Result<Vec<HidCandidate>, String>),
-    BleCandidates(Result<Vec<BleCandidate>, String>),
-    PnpCandidates(Result<Vec<PnpCandidate>, String>),
-    ChannelCheck(Result<(HidCandidate, ChannelCheckReport), String>),
     AutoBatteryScan(Result<AutoBatteryScanReport, String>),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppPage { Overview, Devices, Connect, Settings }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnectionMode { Usb, BluetoothLe, WindowsBattery }
 
 #[derive(Debug, Clone, Default)]
 struct AutoBatteryScanReport {
@@ -151,35 +143,6 @@ struct HidProbeResult {
 
 const BATTERY_LEVEL_UUID: uuid::Uuid = uuid::Uuid::from_u128(0x0000_2A19_0000_1000_8000_0080_5F9B_34FB);
 
-fn scan_ble_candidates() -> Result<Vec<BleCandidate>> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()
-        .context("Не удалось запустить BLE runtime")?;
-    runtime.block_on(async {
-        use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
-        use btleplug::platform::Manager;
-        let manager = Manager::new().await.context("Не удалось инициализировать Bluetooth LE")?;
-        let adapters = manager.adapters().await.context("Не удалось найти Bluetooth-адаптер")?;
-        let Some(adapter) = adapters.into_iter().next() else {
-            return Err(anyhow!("Bluetooth LE-адаптер не найден"));
-        };
-        adapter.start_scan(ScanFilter::default()).await.context("Не удалось начать BLE-сканирование")?;
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let peripherals = adapter.peripherals().await.context("Не удалось получить BLE-устройства")?;
-        let mut found = Vec::new();
-        let mut seen = HashSet::new();
-        for peripheral in peripherals {
-            let address = peripheral.address().to_string();
-            if !seen.insert(address.clone()) { continue; }
-            let name = peripheral.properties().await.ok().flatten()
-                .and_then(|properties| properties.local_name)
-                .unwrap_or_else(|| "Bluetooth LE устройство".to_owned());
-            found.push(BleCandidate { address, name });
-        }
-        let _ = adapter.stop_scan().await;
-        found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        Ok(found)
-    })
-}
 
 fn start_ble_monitor(profile: SavedDevice, sender: Sender<BatteryUpdate>) -> Result<()> {
     thread::Builder::new()
@@ -998,11 +961,6 @@ fn dexp_connection_label(candidate: &HidCandidate) -> &'static str {
     if candidate.product_id == 0xA011 { "USB" } else { "2,4 ГГц ресивер" }
 }
 
-fn check_hid_channel(candidate: &HidCandidate) -> Result<HidProbeResult> {
-    probe_hid_candidate(candidate, Duration::from_secs(5))
-}
-
-
 
 fn monitor_open_device(handle: &HidDevice, profile: &SavedDevice, sender: &Sender<BatteryUpdate>) {
     let Some(field) = profile.battery_field.as_ref() else { return; };
@@ -1120,28 +1078,9 @@ struct HubApp {
     config: AppConfig,
     path: PathBuf,
     page: AppPage,
-    connection_mode: ConnectionMode,
-    candidates: Vec<HidCandidate>,
-    selected: usize,
-    kind: usize,
-    label: String,
-    channel_checking: bool,
-    channel_check_result: Option<String>,
-    pending_hid: Option<(HidCandidate, HidBatteryField, u8)>,
     pending_remove: Option<String>,
-    ble_candidates: Vec<BleCandidate>,
-    selected_ble: usize,
-    ble_scanning: bool,
-    pnp_candidates: Vec<PnpCandidate>,
-    selected_pnp: usize,
-    pnp_scanning: bool,
     auto_scanning: bool,
     auto_scan_report: Option<AutoBatteryScanReport>,
-    known_paths: HashSet<String>,
-    last_auto_scan: Instant,
-    newly_detected: Vec<HidCandidate>,
-    last_detected_count: usize,
-    last_scan_at: Option<Instant>,
     status: String,
     battery_rx: Receiver<BatteryUpdate>,
     battery_tx: Sender<BatteryUpdate>,
@@ -1153,6 +1092,41 @@ struct HubApp {
     exiting: bool,
     window_hidden: bool,
 }
+
+impl HubApp {
+    fn new(
+        config: AppConfig,
+        path: PathBuf,
+        battery_rx: Receiver<BatteryUpdate>,
+        battery_tx: Sender<BatteryUpdate>,
+        taskbar_snapshot: Arc<Mutex<Vec<taskbar_widget::TaskbarEntry>>>,
+        taskbar_actions: Receiver<taskbar_widget::TaskbarAction>,
+    ) -> Self {
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut app = Self {
+            config,
+            path,
+            page: AppPage::Overview,
+            pending_remove: None,
+            auto_scanning: false,
+            auto_scan_report: None,
+            status: "Готово".to_owned(),
+            battery_rx,
+            battery_tx,
+            ui_rx,
+            ui_tx,
+            monitor_started: HashSet::new(),
+            taskbar_snapshot,
+            taskbar_actions,
+            exiting: false,
+            window_hidden: false,
+        };
+        for device in app.config.devices.clone() {
+            app.start_device_monitor(device);
+        }
+        app
+    }
+
 
 impl HubApp {
     fn new(
@@ -1210,13 +1184,6 @@ impl HubApp {
         app
     }
 
-    fn selected_kind(&self) -> DeviceKind {
-        match self.kind {
-            0 => DeviceKind::Mouse,
-            1 => DeviceKind::Headset,
-            _ => DeviceKind::Other,
-        }
-    }
 
     fn start_device_monitor(&mut self, device: SavedDevice) {
         if self.monitor_started.insert(device.id.clone()) {
@@ -1238,61 +1205,6 @@ impl HubApp {
         }
     }
 
-    fn scan_bluetooth(&mut self) {
-        if self.ble_scanning { return; }
-        self.ble_scanning = true;
-        self.status = "Поиск Bluetooth LE-устройств…".to_owned();
-        let tx = self.ui_tx.clone();
-        thread::spawn(move || {
-            let result = scan_ble_candidates().map_err(|error| format!("{error:#}"));
-            let _ = tx.send(UiMessage::BleCandidates(result));
-        });
-    }
-
-
-    fn scan_windows_batteries(&mut self) {
-        if self.pnp_scanning { return; }
-        self.pnp_scanning = true;
-        self.status = "Поиск устройств с батарейным свойством Windows…".to_owned();
-        let tx = self.ui_tx.clone();
-        thread::spawn(move || {
-            let result = scan_windows_batteries().map_err(|error| format!("{error:#}"));
-            let _ = tx.send(UiMessage::PnpCandidates(result));
-        });
-    }
-
-    fn add_pnp_device(&mut self) {
-        let Some(candidate) = self.pnp_candidates.get(self.selected_pnp).cloned() else {
-            self.status = "Сначала найди устройство Windows с батарейным свойством".to_owned();
-            return;
-        };
-        if self.config.devices.iter().any(|device| {
-            device.transport == DeviceTransport::WindowsPnp && device.path.eq_ignore_ascii_case(&candidate.instance_id)
-        }) {
-            self.status = "Это PnP-устройство уже добавлено".to_owned();
-            return;
-        }
-        let id = format!("pnp-{:016x}", candidate.instance_id.to_lowercase().bytes()
-            .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
-        let device = SavedDevice {
-            id,
-            label: if self.label.trim().is_empty() { candidate.name } else { self.label.trim().to_owned() },
-            kind: self.selected_kind(),
-            path: candidate.instance_id,
-            vendor_id: 0,
-            product_id: 0,
-            transport: DeviceTransport::WindowsPnp,
-            battery_field: None,
-            battery: Some(candidate.percent),
-            connected: true,
-            battery_source: Some("Windows PnP · DEVPKEY_Device_BatteryLevel".to_owned()),
-        };
-        self.config.devices.push(device.clone());
-        self.save();
-        self.start_device_monitor(device);
-        self.play_sound();
-        self.status = format!("Устройство добавлено. Windows сообщает {}%.", candidate.percent);
-    }
 
     fn start_auto_battery_scan(&mut self) {
         if self.auto_scanning { return; }
@@ -1361,69 +1273,7 @@ impl HubApp {
         }
     }
 
-    fn refresh_devices(&mut self) {
-        self.status = "Поиск HID-интерфейсов…".to_owned();
-        self.pending_hid = None;
-        self.channel_check_result = None;
-        let tx = self.ui_tx.clone();
-        thread::spawn(move || {
-            let result = enumerate_hid_candidates().map_err(|error| format!("{error:#}"));
-            let _ = tx.send(UiMessage::Candidates(result));
-        });
-    }
 
-    fn begin_channel_check(&mut self) {
-        let Some(candidate) = self.candidates.get(self.selected).cloned() else {
-            self.status = "Сначала найди HID-интерфейсы приёмника.".to_owned();
-            return;
-        };
-        self.channel_checking = true;
-        self.pending_hid = None;
-        self.channel_check_result = None;
-        self.status = "Проверяю HID-канал. Во время проверки пошевели мышью или нажми кнопку.".to_owned();
-        let sender = self.ui_tx.clone();
-        thread::spawn(move || {
-            let result = check_hid_channel(&candidate)
-                .map(|report| (candidate, report))
-                .map_err(|error| format!("{error:#}"));
-            let _ = sender.send(UiMessage::ChannelCheck(result));
-        });
-    }
-
-    fn add_checked_hid_device(&mut self) {
-        let Some((candidate, battery_field, battery_percent)) = self.pending_hid.clone() else {
-            self.status = "Сначала проверь HID-интерфейс и найди Battery Strength.".to_owned();
-            return;
-        };
-        if self.config.devices.iter().any(|device| device.transport == DeviceTransport::Hid && device.path == candidate.path) {
-            self.status = "Этот HID-интерфейс уже добавлен.".to_owned();
-            return;
-        }
-        let id = format!("{:04x}{:04x}-{:016x}", candidate.vendor_id, candidate.product_id,
-            candidate.path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3)));
-        let label = if self.label.trim().is_empty() { candidate.product_name.clone() } else { self.label.trim().to_owned() };
-        let device = SavedDevice {
-            id,
-            label,
-            kind: self.selected_kind(),
-            path: candidate.path,
-            vendor_id: candidate.vendor_id,
-            product_id: candidate.product_id,
-            transport: DeviceTransport::Hid,
-            battery_field: Some(battery_field),
-            battery: Some(battery_percent),
-            connected: true,
-            battery_source: Some("HID Battery Strength".to_owned()),
-        };
-        self.config.devices.push(device.clone());
-        self.save();
-        self.start_device_monitor(device);
-        self.play_sound();
-        self.pending_hid = None;
-        self.label.clear();
-        self.status = "Устройство сохранено. Заряд будет показываться только при чтении поля Battery Strength.".to_owned();
-        self.page = AppPage::Devices;
-    }
 }
 fn apply_ui_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
@@ -1844,107 +1694,17 @@ impl eframe::App for HubApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
 
-        while let Ok(message) = self.ui_rx.try_recv() {
-            match message {
-                UiMessage::Candidates(Ok(list)) => {
-                    let previous: HashSet<String> = self.candidates.iter()
-                        .map(|candidate| candidate.path.clone()).collect();
-                    self.newly_detected = list.iter()
-                        .filter(|candidate| !previous.contains(&candidate.path))
-                        .cloned().collect();
-                    self.candidates = list;
-                    self.selected = 0;
-                    self.last_detected_count = self.candidates.len();
-                    self.last_scan_at = Some(Instant::now());
-                    self.status = format!(
-                        "Найдено HID-интерфейсов: {} · новых: {}.",
-                        self.candidates.len(), self.newly_detected.len()
-                    );
-                    if !self.newly_detected.is_empty() { self.play_sound(); }
-                }
-                UiMessage::Candidates(Err(error)) => self.status = format!("Ошибка поиска HID: {error}"),
-                UiMessage::AutoDetected(Ok(list)) => {
-                    let current: HashSet<String> = list.iter()
-                        .map(|candidate| candidate.path.clone()).collect();
-                    let added: Vec<HidCandidate> = list.iter()
-                        .filter(|candidate| !self.known_paths.contains(&candidate.path))
-                        .cloned().collect();
-                    let removed = self.known_paths.difference(&current).count();
-                    self.candidates = list;
-                    self.last_detected_count = self.candidates.len();
-                    self.last_scan_at = Some(Instant::now());
-                    if !added.is_empty() {
-                        self.play_sound();
-                        self.newly_detected = added;
-                        self.status = format!(
-                            "Новые HID-интерфейсы: {} · всего найдено: {}.",
-                            self.newly_detected.len(), self.last_detected_count
-                        );
-                        self.selected = 0;
-                    } else if removed > 0 {
-                        self.newly_detected.clear();
-                        self.status = format!(
-                            "Список HID обновлён: найдено {} · исчезло {}.",
-                            self.last_detected_count, removed
-                        );
-                    }
-                    self.known_paths = current;
-                    if self.selected >= self.candidates.len() { self.selected = 0; }
-                }
-                UiMessage::AutoDetected(Err(_)) => {}
-                UiMessage::BleCandidates(Ok(list)) => {
-                    self.ble_scanning = false;
-                    self.ble_candidates = list;
-                    self.selected_ble = 0;
-                    self.status = format!("Найдено Bluetooth LE-устройств: {}.", self.ble_candidates.len());
-                }
-                UiMessage::BleCandidates(Err(error)) => {
-                    self.ble_scanning = false;
-                    self.status = format!("Bluetooth LE: {error}");
-                }
-                UiMessage::PnpCandidates(Ok(list)) => {
-                    self.pnp_scanning = false;
-                    self.pnp_candidates = list;
-                    self.selected_pnp = 0;
-                    self.status = format!("Найдено Windows BatteryLevel-устройств: {}.", self.pnp_candidates.len());
-                }
-                UiMessage::PnpCandidates(Err(error)) => {
-                    self.pnp_scanning = false;
-                    self.status = format!("Поиск Windows BatteryLevel завершился ошибкой: {error}");
-                }
-                UiMessage::AutoBatteryScan(result) => {
-                    self.auto_scanning = false;
-                    match result {
-                        Ok(report) => self.finish_auto_battery_scan(report),
-                        Err(error) => {
-                            self.status = format!("Автопоиск не завершён: {error}");
-                            log_event("ERROR", &format!("Automatic battery discovery failed: {error}"));
-                        }
-                    }
-                }
-                UiMessage::ChannelCheck(result) => {
-                    self.channel_checking = false;
-                    match result {
-                        Ok((candidate, report)) => {
-                            let summary = channel_check_summary(&candidate, &report);
-                            self.channel_check_result = Some(summary.clone());
-                            if let (Some(field), Some(percent)) = (report.battery_field.clone(), report.battery_percent) {
-                                self.pending_hid = Some((candidate, field, percent));
-                                self.status = format!("Получен настоящий заряд: {percent}%. Можно добавить устройство.");
-                            } else {
-                                self.pending_hid = None;
-                                self.status = "Устройство обнаружено, но живое значение заряда не получено. Оно не будет сохранено.".to_owned();
-                            }
-                        }
-                        Err(error) => {
-                            let message = format!("Проверка канала не выполнена: {error}");
-                            self.channel_check_result = Some(message.clone());
-                            self.status = message;
-                        }
-                    }
+        while let Ok(UiMessage::AutoBatteryScan(result)) = self.ui_rx.try_recv() {
+            self.auto_scanning = false;
+            match result {
+                Ok(report) => self.finish_auto_battery_scan(report),
+                Err(error) => {
+                    self.status = format!("Автопоиск не завершён: {error}");
+                    log_event("ERROR", &format!("Automatic battery discovery failed: {error}"));
                 }
             }
         }
+
 
         egui::Panel::top("app-header").show(ui_root, |ui| {
             ui.horizontal(|ui| {
